@@ -22,6 +22,7 @@
   - [7. Bulkhead Resource Isolation](#7-bulkhead-resource-isolation)
   - [8. Resilient Exponential Backoff & Jitter](#8-resilient-exponential-backoff--jitter)
   - [9. Scatter-Gather with Quorum & Cancellation](#9-scatter-gather-with-quorum--cancellation)
+  - [10. Distributed Saga Orchestrator (Compensating Transactions)](#10-distributed-saga-orchestrator-compensating-transactions)
 - [Catalog of Patterns](#-catalog-of-patterns)
   - [Concurrency Primitives](#concurrency-primitives)
   - [Idiomatic & GoF Design Patterns](#idiomatic--gof-design-patterns)
@@ -182,6 +183,31 @@ sequenceDiagram
     SG-->>Client: Return Aggregated Quorum Results (15ms total)
 ```
 
+### 10. Distributed Saga Orchestrator (Compensating Transactions)
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Client
+    participant Saga as Saga Coordinator
+    participant Pay as Payment Service
+    participant Inv as Warehouse (Inventory)
+    participant Ship as Shipping Service
+
+    Client->>Saga: Execute(OrderCheckoutState)
+    Saga->>Pay: Action: AuthorizePayment($850)
+    Pay-->>Saga: 200 OK (Auth-ID: TX-44001)
+    Saga->>Inv: Action: ReserveStock(Warehouse-East)
+    Inv-->>Saga: 200 OK (Stock Locked)
+    Saga->>Ship: Action: DispatchCarrier()
+    Ship-->>Saga: 500 Error (Carrier Outage / Reject)
+    Note over Saga: Step Failed! Initiate LIFO Compensating Rollback
+    Saga->>Inv: Compensate: ReleaseStock(Warehouse-East)
+    Inv-->>Saga: Stock Released (Compensated)
+    Saga->>Pay: Compensate: Void/Refund($850)
+    Pay-->>Saga: Funds Refunded (Compensated)
+    Saga-->>Client: Return SagaError (Eventual Consistency Preserved)
+```
+
 ---
 
 ## 📦 Catalog of Patterns
@@ -210,6 +236,7 @@ sequenceDiagram
 | **Middleware / Decorator** | `pkg/patterns/middleware` | Onion-style HTTP request decorators for Distributed Tracing (Correlation ID), Request Timing, and Panic Recovery. |
 | **Strategy** | `pkg/patterns/strategy` | Polymorphic payment engines (Credit Card, Crypto, ACH) hot-swappable at runtime. |
 | **Thread-Safe Singleton** | `pkg/patterns/singleton` | Safe single-instance initialization using `sync.Once`. |
+| **Saga Orchestrator** | `pkg/patterns/saga` | Distributed multi-service transaction coordinator featuring generic typed state, concurrent step groups, automatic reverse (LIFO) compensating rollback, and fault tolerance without 2PC. |
 
 ---
 
@@ -238,6 +265,9 @@ BenchmarkRetry_TransientWithJitter-10           273542       3740.0 ns/op       
 BenchmarkScatterGather_FastQuorum-10           1334749        804.4 ns/op        984 B/op         16 allocs/op
 BenchmarkScatterGather_AllComplete-10          1414911        828.4 ns/op        984 B/op         16 allocs/op
 BenchmarkScatterGather_Aggregator-10           1941706        619.5 ns/op        936 B/op         15 allocs/op
+BenchmarkSaga_Success-10                       2898758        411.4 ns/op        856 B/op          7 allocs/op
+BenchmarkSaga_CompensateOnFailure-10           1528015        798.6 ns/op       1832 B/op         15 allocs/op
+BenchmarkSaga_ConcurrentStepGroups-10          1579855        775.2 ns/op       1544 B/op         18 allocs/op
 BenchmarkWorkerPool-10                            2457     481460 ns/op       4363 B/op         16 allocs/op
 BenchmarkUnboundedGoroutines-10                   3879     294619 ns/op      40059 B/op       2001 allocs/op
 ```

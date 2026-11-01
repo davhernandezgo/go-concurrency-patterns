@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/workerpool"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/patterns/functionaloptions"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/patterns/middleware"
+	"github.com/davhernandezgo/go-concurrency-patterns/pkg/patterns/saga"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/patterns/strategy"
 )
 
@@ -43,6 +45,7 @@ func main() {
 	runBulkheadDemo()
 	runRetryDemo()
 	runScatterGatherDemo()
+	runSagaDemo()
 
 	fmt.Println("\n✨ All pattern demonstrations finished successfully!")
 }
@@ -435,4 +438,152 @@ func runScatterGatherDemo() {
 	stats := engine.Stats()
 	fmt.Printf(" [Scatter-Gather Telemetry] Ops: %d, QuorumEarlyExits: %d, FullCompletions: %d, EarlyExitRatio: %.1f%%\n",
 		stats.TotalOperations, stats.QuorumEarlyExits, stats.FullCompletions, stats.QuorumEarlyExitRatio())
+}
+
+type OrderCheckoutState struct {
+	OrderID         string
+	Amount          float64
+	PaymentAuthID   string
+	InventoryLocked bool
+	LoyaltyPoints   int
+	TrackingNumber  string
+	AuditJournal    []string
+}
+
+func runSagaDemo() {
+	fmt.Println("\n--- [15] Distributed Patterns: Saga Orchestrator (Compensating Transactions) ---")
+	ctx := context.Background()
+
+	// 1. Successful Saga Workflow
+	fmt.Println(" -> [Scenario 1] Executing Happy Path Checkout Saga:")
+	coordSuccess := saga.New[OrderCheckoutState](
+		saga.WithDefaultStepTimeout[OrderCheckoutState](5 * time.Second),
+	)
+
+	coordSuccess.AddStep(saga.NewStep(
+		"AuthorizePayment",
+		func(ctx context.Context, s *OrderCheckoutState) error {
+			s.PaymentAuthID = "AUTH-TX-99881"
+			s.AuditJournal = append(s.AuditJournal, fmt.Sprintf("Authorized $%.2f (ID: %s)", s.Amount, s.PaymentAuthID))
+			return nil
+		},
+		func(ctx context.Context, s *OrderCheckoutState) error {
+			s.AuditJournal = append(s.AuditJournal, fmt.Sprintf("Refunded $%.2f (ID: %s)", s.Amount, s.PaymentAuthID))
+			s.PaymentAuthID = ""
+			return nil
+		},
+	))
+
+	coordSuccess.AddConcurrentSteps(
+		saga.NewStep(
+			"ReserveInventory",
+			func(ctx context.Context, s *OrderCheckoutState) error {
+				s.InventoryLocked = true
+				s.AuditJournal = append(s.AuditJournal, "Locked 2x Units in Warehouse-East")
+				return nil
+			},
+			func(ctx context.Context, s *OrderCheckoutState) error {
+				s.InventoryLocked = false
+				s.AuditJournal = append(s.AuditJournal, "Released Units back to Inventory")
+				return nil
+			},
+		),
+		saga.NewStep(
+			"AccrueLoyaltyPoints",
+			func(ctx context.Context, s *OrderCheckoutState) error {
+				s.LoyaltyPoints = 150
+				s.AuditJournal = append(s.AuditJournal, "Credited 150 Loyalty Points to Member")
+				return nil
+			},
+			func(ctx context.Context, s *OrderCheckoutState) error {
+				s.LoyaltyPoints = 0
+				s.AuditJournal = append(s.AuditJournal, "Revoked 150 Loyalty Points")
+				return nil
+			},
+		),
+	)
+
+	coordSuccess.AddStep(saga.NewStep(
+		"DispatchCarrierOrder",
+		func(ctx context.Context, s *OrderCheckoutState) error {
+			s.TrackingNumber = "FEDEX-8821-TRACK"
+			s.AuditJournal = append(s.AuditJournal, fmt.Sprintf("Assigned Courier: %s", s.TrackingNumber))
+			return nil
+		},
+		func(ctx context.Context, s *OrderCheckoutState) error {
+			s.AuditJournal = append(s.AuditJournal, fmt.Sprintf("Cancelled Waybill: %s", s.TrackingNumber))
+			s.TrackingNumber = ""
+			return nil
+		},
+	))
+
+	state1 := &OrderCheckoutState{OrderID: "ORD-9901", Amount: 149.99}
+	res1, err1 := coordSuccess.Execute(ctx, state1)
+	if err1 != nil {
+		fmt.Printf(" [Saga Error] %v\n", err1)
+	} else {
+		fmt.Printf("   ✓ Saga Finished: Order %s CONFIRMED (took %v)\n", state1.OrderID, res1.Duration)
+		for _, entry := range state1.AuditJournal {
+			fmt.Printf("     [Forward Action] %s\n", entry)
+		}
+	}
+
+	// 2. Simulated Downstream Failure & Automatic LIFO Rollback
+	fmt.Println("\n -> [Scenario 2] Executing Saga with Failure (Automatic Compensating Rollback):")
+	coordRollback := saga.New[OrderCheckoutState](
+		saga.WithCompensationRetries[OrderCheckoutState](2, 5*time.Millisecond),
+	)
+
+	coordRollback.AddStep(saga.NewStep(
+		"AuthorizePayment",
+		func(ctx context.Context, s *OrderCheckoutState) error {
+			s.PaymentAuthID = "AUTH-TX-44001"
+			fmt.Printf("   [Forward 1/3] Authorized $%.2f (ID: %s)\n", s.Amount, s.PaymentAuthID)
+			return nil
+		},
+		func(ctx context.Context, s *OrderCheckoutState) error {
+			fmt.Printf("   [Rollback 2/2] Voids/Refunds $%.2f to customer (ID: %s)\n", s.Amount, s.PaymentAuthID)
+			s.PaymentAuthID = ""
+			return nil
+		},
+	))
+
+	coordRollback.AddStep(saga.NewStep(
+		"ReserveInventory",
+		func(ctx context.Context, s *OrderCheckoutState) error {
+			s.InventoryLocked = true
+			fmt.Printf("   [Forward 2/3] Reserved stock in Fulfillment Center\n")
+			return nil
+		},
+		func(ctx context.Context, s *OrderCheckoutState) error {
+			fmt.Printf("   [Rollback 1/2] Released reserved stock back into warehouse bin\n")
+			s.InventoryLocked = false
+			return nil
+		},
+	))
+
+	coordRollback.AddStep(saga.NewStep(
+		"ComplianceFraudCheck",
+		func(ctx context.Context, s *OrderCheckoutState) error {
+			fmt.Printf("   [Forward 3/3] Running Anti-Fraud & AML check...\n")
+			return errors.New("fraud compliance rejected: high risk score 94/100")
+		},
+		nil,
+	))
+
+	state2 := &OrderCheckoutState{OrderID: "ORD-9902", Amount: 850.00}
+	res2, err2 := coordRollback.Execute(ctx, state2)
+	if err2 != nil {
+		fmt.Printf("   ⚠️  Saga Failed as expected: %v\n", err2)
+		fmt.Printf("   ✓ Eventual Consistency Preserved: Compensated=%v, Duration=%v\n",
+			res2.Compensated, res2.Duration)
+	}
+
+	stats := coordSuccess.Stats()
+	rollbackStats := coordRollback.Stats()
+	fmt.Printf(" [Saga Telemetry] Total: %d, Success: %d, RolledBack: %d, CompensationFailures: %d\n",
+		stats.TotalSagas+rollbackStats.TotalSagas,
+		stats.SuccessfulSagas+rollbackStats.SuccessfulSagas,
+		stats.CompensatedSagas+rollbackStats.CompensatedSagas,
+		stats.FailedCompensations+rollbackStats.FailedCompensations)
 }
