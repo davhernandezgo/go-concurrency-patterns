@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"time"
 
+	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/adaptivelimit"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/bulkhead"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/circuitbreaker"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/fanout"
@@ -46,6 +47,7 @@ func main() {
 	runRetryDemo()
 	runScatterGatherDemo()
 	runSagaDemo()
+	runAdaptiveLimitDemo()
 
 	fmt.Println("\n✨ All pattern demonstrations finished successfully!")
 }
@@ -586,4 +588,61 @@ func runSagaDemo() {
 		stats.SuccessfulSagas+rollbackStats.SuccessfulSagas,
 		stats.CompensatedSagas+rollbackStats.CompensatedSagas,
 		stats.FailedCompensations+rollbackStats.FailedCompensations)
+}
+
+func runAdaptiveLimitDemo() {
+	fmt.Println("\n--- [16] Concurrency: Adaptive Concurrency Limiting (TCP Vegas & Gradient2) ---")
+
+	limiter := adaptivelimit.New(
+		adaptivelimit.WithInitialLimit(5.0),
+		adaptivelimit.WithLimitBounds(1.0, 20.0),
+		adaptivelimit.WithAlgorithm(adaptivelimit.NewVegasAlgorithm(func(v *adaptivelimit.VegasAlgorithm) {
+			v.Alpha = 2.0
+			v.Beta = 4.0
+			v.StepSize = 1.0
+		})),
+		adaptivelimit.WithQueue(5, 50*time.Millisecond),
+	)
+
+	ctx := context.Background()
+
+	fmt.Println(" -> [Phase 1] Establishing fast baseline latency (minRTT):")
+	tok, _ := limiter.Acquire(ctx)
+	time.Sleep(5 * time.Millisecond)
+	tok.OnSuccess()
+
+	snap1 := limiter.Snapshot()
+	fmt.Printf("    Initial State: CurrentLimit=%.1f, InFlight=%d, MinRTT=%v\n",
+		snap1.CurrentLimit, snap1.InFlight, snap1.MinRTT)
+
+	fmt.Println("\n -> [Phase 2] Simulating fast healthy traffic (low queue delay):")
+	for i := 0; i < 4; i++ {
+		t, err := limiter.Acquire(ctx)
+		if err == nil {
+			time.Sleep(2 * time.Millisecond)
+			t.OnSuccess()
+		}
+	}
+	snap2 := limiter.Snapshot()
+	fmt.Printf("    Traffic Burst: Limit expanded dynamically to %.1f (MinRTT: %v)\n",
+		snap2.CurrentLimit, snap2.MinRTT)
+
+	fmt.Println("\n -> [Phase 3] Simulating downstream congestion (latency spike & queueing):")
+	var tokens []adaptivelimit.Token
+	for i := 0; i < int(snap2.CurrentLimit); i++ {
+		t, ok := limiter.TryAcquire()
+		if ok {
+			tokens = append(tokens, t)
+		}
+	}
+	time.Sleep(40 * time.Millisecond) // artificially high RTT
+	for _, t := range tokens {
+		t.OnSuccess()
+	}
+
+	snap3 := limiter.Snapshot()
+	fmt.Printf("    Congestion Detected: Limit contracted to %.1f to prevent cascading collapse\n",
+		snap3.CurrentLimit)
+	fmt.Printf(" [Adaptive Limit Telemetry] Acquired: %d, Rejected: %d, Success: %d, Errors: %d, Algorithm: %s\n",
+		snap3.TotalAcquired, snap3.TotalRejected, snap3.TotalSuccess, snap3.TotalErrors, snap3.Algorithm)
 }

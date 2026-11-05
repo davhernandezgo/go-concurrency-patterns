@@ -23,6 +23,7 @@
   - [8. Resilient Exponential Backoff & Jitter](#8-resilient-exponential-backoff--jitter)
   - [9. Scatter-Gather with Quorum & Cancellation](#9-scatter-gather-with-quorum--cancellation)
   - [10. Distributed Saga Orchestrator (Compensating Transactions)](#10-distributed-saga-orchestrator-compensating-transactions)
+  - [11. Adaptive Concurrency Limiting (TCP Vegas & Gradient2)](#11-adaptive-concurrency-limiting-tcp-vegas--gradient2)
 - [Catalog of Patterns](#-catalog-of-patterns)
   - [Concurrency Primitives](#concurrency-primitives)
   - [Idiomatic & GoF Design Patterns](#idiomatic--gof-design-patterns)
@@ -208,6 +209,26 @@ sequenceDiagram
     Saga-->>Client: Return SagaError (Eventual Consistency Preserved)
 ```
 
+### 11. Adaptive Concurrency Limiting (TCP Vegas & Gradient2)
+```mermaid
+flowchart TD
+    Req[Incoming Request] --> Limiter{In-Flight < Limit?}
+    Limiter -->|Yes| Exec[Execute Operation & Start Timer]
+    Limiter -->|No & Queue Full| Rej[429 / ErrLimitExceeded]
+    Limiter -->|No & Queue Space| Queue[Wait in Queue for Permit]
+    Queue --> Exec
+    Exec --> Measure[Stop Timer: Observe RTT]
+    Measure --> MinTracker[(Sliding Window Min-RTT Tracker)]
+    Measure --> Algo{Algorithm Engine}
+    MinTracker --> Algo
+    Algo -->|Vegas: Queue < Alpha| Expand[Increase Concurrency Limit +1]
+    Algo -->|Vegas: Queue > Beta| Contract[Throttle Concurrency Limit -1]
+    Algo -->|Gradient2 / Drop| Backoff[Multiplicative Backoff / Headroom Recalculation]
+    Expand --> NextSlot[Signal Next Queued Waiter]
+    Contract --> NextSlot
+    Backoff --> NextSlot
+```
+
 ---
 
 ## 📦 Catalog of Patterns
@@ -227,6 +248,7 @@ sequenceDiagram
 | **Bulkhead** (`pkg/concurrency/bulkhead`) | Isolates downstream dependency resources and throttles execution. | Bounded concurrency limit, queue capacity buffering, strict queue wait timeout, fail-fast `TryExecute()`, zero allocations on fast-path. |
 | **Retry & Jitter** (`pkg/concurrency/retry`) | Resilient transient failure recovery with backoff and anti-collision jitter. | Exponential growth, configurable jitter strategies (`FullJitter`, `EqualJitter`, `NoJitter`), error classification predicates (`WithRetryIf`), and non-leaking context timers. |
 | **Scatter-Gather** (`pkg/concurrency/scattergather`) | Parallel query federation across distributed shards/replicas with quorum. | MinQuorum fast-exit, deadline-bounded graceful degradation, fail-fast on impossible quorum, early context cancellation of slower in-flight tasks, custom aggregation folding, and atomic telemetry. |
+| **Adaptive Concurrency Limiter** (`pkg/concurrency/adaptivelimit`) | Dynamic auto-tuning concurrency limit based on live latency feedback (TCP Vegas & Netflix Gradient2). | Replaces fragile static bulkheads with dynamic Little's Law feedback. Expands capacity during low latency and automatically throttles during congestion/GC pauses, sliding-window min-RTT tracking, bounded wait queue, and zero-allocation updates (380M+ ops/sec). |
 
 ### Idiomatic & GoF Design Patterns
 
@@ -265,6 +287,10 @@ BenchmarkRetry_TransientWithJitter-10           273542       3740.0 ns/op       
 BenchmarkScatterGather_FastQuorum-10           1334749        804.4 ns/op        984 B/op         16 allocs/op
 BenchmarkScatterGather_AllComplete-10          1414911        828.4 ns/op        984 B/op         16 allocs/op
 BenchmarkScatterGather_Aggregator-10           1941706        619.5 ns/op        936 B/op         15 allocs/op
+BenchmarkLimiter_TryAcquire_Release-10         6397892        170.0 ns/op         64 B/op          1 allocs/op
+BenchmarkLimiter_Acquire_Parallel-10           2430813        491.7 ns/op         64 B/op          1 allocs/op
+BenchmarkLimiter_Vegas_Update-10             385538967          3.1 ns/op          0 B/op          0 allocs/op
+BenchmarkLimiter_Gradient_Update-10          382247167          3.1 ns/op          0 B/op          0 allocs/op
 BenchmarkSaga_Success-10                       2898758        411.4 ns/op        856 B/op          7 allocs/op
 BenchmarkSaga_CompensateOnFailure-10           1528015        798.6 ns/op       1832 B/op         15 allocs/op
 BenchmarkSaga_ConcurrentStepGroups-10          1579855        775.2 ns/op       1544 B/op         18 allocs/op
