@@ -24,6 +24,7 @@
   - [9. Scatter-Gather with Quorum & Cancellation](#9-scatter-gather-with-quorum--cancellation)
   - [10. Distributed Saga Orchestrator (Compensating Transactions)](#10-distributed-saga-orchestrator-compensating-transactions)
   - [11. Adaptive Concurrency Limiting (TCP Vegas & Gradient2)](#11-adaptive-concurrency-limiting-tcp-vegas--gradient2)
+  - [12. Future & Promise with Async Combinators](#12-future--promise-with-async-combinators)
 - [Catalog of Patterns](#-catalog-of-patterns)
   - [Concurrency Primitives](#concurrency-primitives)
   - [Idiomatic & GoF Design Patterns](#idiomatic--gof-design-patterns)
@@ -229,6 +230,24 @@ flowchart TD
     Backoff --> NextSlot
 ```
 
+### 12. Future & Promise with Async Combinators
+```mermaid
+flowchart TD
+    Client[Caller / Producer] -->|Spawn / NewPromise| P[Promise / Future]
+    P -->|Background Goroutine| Task[Async Task Computation]
+    Task -->|Success| Fulfilled[Resolve Value: FULFILLED]
+    Task -->|Failure| Rejected[Reject Error: REJECTED]
+    Task -->|Cancel| Cancelled[Cancel: CANCELLED]
+    Fulfilled --> DoneChan[Close f.Done Channel & Memoize Result]
+    Rejected --> DoneChan
+    Cancelled --> DoneChan
+    DoneChan --> Reader1[Consumer 1: f.Get / Fast Memoized Read]
+    DoneChan --> Reader2[Consumer 2: f.Get / Fast Memoized Read]
+    DoneChan --> ThenChain[Then Monadic Pipe: f -> NextFuture]
+    DoneChan --> CatchHandler[Catch Recovery: Error -> Fallback]
+    DoneChan --> Comb[Combinators: All / Any / Race / AllSettled]
+```
+
 ---
 
 ## 📦 Catalog of Patterns
@@ -249,6 +268,7 @@ flowchart TD
 | **Retry & Jitter** (`pkg/concurrency/retry`) | Resilient transient failure recovery with backoff and anti-collision jitter. | Exponential growth, configurable jitter strategies (`FullJitter`, `EqualJitter`, `NoJitter`), error classification predicates (`WithRetryIf`), and non-leaking context timers. |
 | **Scatter-Gather** (`pkg/concurrency/scattergather`) | Parallel query federation across distributed shards/replicas with quorum. | MinQuorum fast-exit, deadline-bounded graceful degradation, fail-fast on impossible quorum, early context cancellation of slower in-flight tasks, custom aggregation folding, and atomic telemetry. |
 | **Adaptive Concurrency Limiter** (`pkg/concurrency/adaptivelimit`) | Dynamic auto-tuning concurrency limit based on live latency feedback (TCP Vegas & Netflix Gradient2). | Replaces fragile static bulkheads with dynamic Little's Law feedback. Expands capacity during low latency and automatically throttles during congestion/GC pauses, sliding-window min-RTT tracking, bounded wait queue, and zero-allocation updates (380M+ ops/sec). |
+| **Future & Promise** (`pkg/concurrency/future`) | Type-safe asynchronous computation with monadic chaining and combinators. | Thread-safe zero-contention memoization (23M+ ops/sec), `Promise.Resolve()` / `Reject()`, monadic `.Then()` / `.Catch()`, non-blocking `.Done()`, context-aware `.Get()`, and async combinators (`All` fail-fast, `Any` aggregate-error, `Race` fastest-replica, `AllSettled`). |
 
 ### Idiomatic & GoF Design Patterns
 
@@ -287,6 +307,11 @@ BenchmarkRetry_TransientWithJitter-10           273542       3740.0 ns/op       
 BenchmarkScatterGather_FastQuorum-10           1334749        804.4 ns/op        984 B/op         16 allocs/op
 BenchmarkScatterGather_AllComplete-10          1414911        828.4 ns/op        984 B/op         16 allocs/op
 BenchmarkScatterGather_Aggregator-10           1941706        619.5 ns/op        936 B/op         15 allocs/op
+BenchmarkFuture_Resolved_Get-10               22998363         51.7 ns/op          0 B/op          0 allocs/op
+BenchmarkFuture_Promise_Resolve-10            19597155         60.8 ns/op        176 B/op          2 allocs/op
+BenchmarkFuture_Then_Chain-10                  2115434        563.3 ns/op        408 B/op          6 allocs/op
+BenchmarkFuture_Spawn_Get-10                   2011544        592.4 ns/op        352 B/op          6 allocs/op
+BenchmarkFuture_All_10Tasks-10                  251983       4711.0 ns/op       3216 B/op         38 allocs/op
 BenchmarkLimiter_TryAcquire_Release-10         6397892        170.0 ns/op         64 B/op          1 allocs/op
 BenchmarkLimiter_Acquire_Parallel-10           2430813        491.7 ns/op         64 B/op          1 allocs/op
 BenchmarkLimiter_Vegas_Update-10             385538967          3.1 ns/op          0 B/op          0 allocs/op

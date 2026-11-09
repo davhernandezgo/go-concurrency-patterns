@@ -13,6 +13,7 @@ import (
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/bulkhead"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/circuitbreaker"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/fanout"
+	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/future"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/hedged"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/pipeline"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/pubsub"
@@ -48,6 +49,7 @@ func main() {
 	runScatterGatherDemo()
 	runSagaDemo()
 	runAdaptiveLimitDemo()
+	runFutureDemo()
 
 	fmt.Println("\n✨ All pattern demonstrations finished successfully!")
 }
@@ -645,4 +647,60 @@ func runAdaptiveLimitDemo() {
 		snap3.CurrentLimit)
 	fmt.Printf(" [Adaptive Limit Telemetry] Acquired: %d, Rejected: %d, Success: %d, Errors: %d, Algorithm: %s\n",
 		snap3.TotalAcquired, snap3.TotalRejected, snap3.TotalSuccess, snap3.TotalErrors, snap3.Algorithm)
+}
+
+func runFutureDemo() {
+	fmt.Println("\n--- [17] Concurrency: Future & Promise with Async Combinators ---")
+
+	ctx := context.Background()
+
+	// Scenario 1: Parallel Microservice Aggregation with All
+	fmt.Println(" -> [Scenario 1] Concurrent microservice aggregation with All():")
+	userFuture := future.Spawn(ctx, func(ctx context.Context) (string, error) {
+		time.Sleep(20 * time.Millisecond)
+		return "User: David Hernandez (Senior Distributed Systems Engineer)", nil
+	})
+	walletFuture := future.Spawn(ctx, func(ctx context.Context) (string, error) {
+		time.Sleep(15 * time.Millisecond)
+		return "Balance: $12,450.00 USD", nil
+	})
+	tierFuture := future.Spawn(ctx, func(ctx context.Context) (string, error) {
+		time.Sleep(10 * time.Millisecond)
+		return "Membership: Enterprise Platinum", nil
+	})
+
+	allFut := future.All(ctx, userFuture, walletFuture, tierFuture)
+	profileData, err := allFut.Get(ctx)
+	if err != nil {
+		log.Fatalf("allFut failed: %v", err)
+	}
+	for _, entry := range profileData {
+		fmt.Printf("    * %s\n", entry)
+	}
+
+	// Scenario 2: Monadic chaining with Then and Catch fallback
+	fmt.Println("\n -> [Scenario 2] Monadic composition with Then() and Catch() recovery:")
+	rawInput := future.Resolved(100)
+	taxCalc := future.Then(rawInput, func(amount int) (float64, error) {
+		return float64(amount) * 1.19, nil
+	})
+	formatted := future.Then(taxCalc, func(total float64) (string, error) {
+		return fmt.Sprintf("$%.2f (inclusive of 19%% VAT)", total), nil
+	})
+	finalBill, _ := formatted.Get(ctx)
+	fmt.Printf("    Calculated Invoice: %s\n", finalBill)
+
+	// Scenario 3: Redundant service query with Race() (Fastest replica wins)
+	fmt.Println("\n -> [Scenario 3] Speculative multi-region lookup with Race() (Fastest replica):")
+	usEast := future.Spawn(ctx, func(ctx context.Context) (string, error) {
+		time.Sleep(35 * time.Millisecond)
+		return "Data from us-east-1 (35ms)", nil
+	})
+	euWest := future.Spawn(ctx, func(ctx context.Context) (string, error) {
+		time.Sleep(12 * time.Millisecond)
+		return "Data from eu-west-1 (12ms - Fastest)", nil
+	})
+	fastestReplica := future.Race(ctx, usEast, euWest)
+	res, _ := fastestReplica.Get(ctx)
+	fmt.Printf("    Winner Replica: %s\n", res)
 }
