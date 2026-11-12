@@ -22,6 +22,7 @@ import (
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/scattergather"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/singleflight"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/workerpool"
+	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/workstealing"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/patterns/functionaloptions"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/patterns/middleware"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/patterns/saga"
@@ -50,6 +51,7 @@ func main() {
 	runSagaDemo()
 	runAdaptiveLimitDemo()
 	runFutureDemo()
+	runWorkStealingDemo()
 
 	fmt.Println("\n✨ All pattern demonstrations finished successfully!")
 }
@@ -703,4 +705,43 @@ func runFutureDemo() {
 	fastestReplica := future.Race(ctx, usEast, euWest)
 	res, _ := fastestReplica.Get(ctx)
 	fmt.Printf("    Winner Replica: %s\n", res)
+}
+
+func runWorkStealingDemo() {
+	fmt.Println("\n--- [18] Concurrency: Work-Stealing Task Scheduler (Per-Worker Deques) ---")
+
+	ctx := context.Background()
+	sched := workstealing.New(workstealing.WithWorkers(4), workstealing.WithMaxStealBatch(8))
+	defer sched.Stop()
+
+	// Scenario 1: Skewed Workload Balancing via Batch Stealing
+	fmt.Println(" -> [Scenario 1] Submitting 40 tasks exclusively to Worker 0 (skewed load):")
+	tasks := make([]workstealing.Task, 40)
+	for i := range tasks {
+		tasks[i] = func(taskCtx context.Context) error {
+			time.Sleep(2 * time.Millisecond)
+			return nil
+		}
+	}
+	if _, err := sched.SubmitBatchTo(0, ctx, tasks); err != nil {
+		log.Fatalf("SubmitBatchTo failed: %v", err)
+	}
+	sched.Wait()
+
+	stats := sched.Stats()
+	fmt.Printf("    Total Executed: %d | Tasks Stolen: %d (%d steal ops)\n",
+		stats.TotalExecuted, stats.TotalStolen, stats.TotalStealOps)
+	fmt.Printf("    Per-Worker Execution Balance: %v\n", stats.WorkerExecuted)
+
+	// Scenario 2: Ordered ParallelMap across Work-Stealing Pool
+	fmt.Println("\n -> [Scenario 2] ParallelMap preserving order across work-stealing workers:")
+	shards := []string{"us-east", "eu-west", "ap-south", "sa-east"}
+	results, err := workstealing.ParallelMap(sched, ctx, shards, func(taskCtx context.Context, region string) (string, error) {
+		time.Sleep(3 * time.Millisecond)
+		return fmt.Sprintf("%s:healthy", region), nil
+	})
+	if err != nil {
+		log.Fatalf("ParallelMap failed: %v", err)
+	}
+	fmt.Printf("    Mapped Results: %v\n", results)
 }

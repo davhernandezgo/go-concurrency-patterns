@@ -25,6 +25,7 @@
   - [10. Distributed Saga Orchestrator (Compensating Transactions)](#10-distributed-saga-orchestrator-compensating-transactions)
   - [11. Adaptive Concurrency Limiting (TCP Vegas & Gradient2)](#11-adaptive-concurrency-limiting-tcp-vegas--gradient2)
   - [12. Future & Promise with Async Combinators](#12-future--promise-with-async-combinators)
+  - [13. Work-Stealing Task Scheduler](#13-work-stealing-task-scheduler)
 - [Catalog of Patterns](#-catalog-of-patterns)
   - [Concurrency Primitives](#concurrency-primitives)
   - [Idiomatic & GoF Design Patterns](#idiomatic--gof-design-patterns)
@@ -248,6 +249,19 @@ flowchart TD
     DoneChan --> Comb[Combinators: All / Any / Race / AllSettled]
 ```
 
+### 13. Work-Stealing Task Scheduler
+```mermaid
+flowchart TD
+    Ext["External Producer (P2C Routing)"] -->|PushBottom| D0["Worker 0 Local Deque"]
+    Ext -->|PushBottom| D1["Worker 1 Local Deque"]
+    W0["Worker 0"] -->|PopBottom LIFO| D0
+    W0 -->|Spawn Subtasks| D0
+    W1["Worker 1 (Idle Thief)"] -->|Empty Local Deque| Probe{"Randomized Victim Probe"}
+    Probe -->|StealBatch FIFO Half| D0
+    D0 -->|Batch Stolen Tasks| D1
+    W1 -->|Execute First & Push Surplus| D1
+```
+
 ---
 
 ## 📦 Catalog of Patterns
@@ -269,6 +283,7 @@ flowchart TD
 | **Scatter-Gather** (`pkg/concurrency/scattergather`) | Parallel query federation across distributed shards/replicas with quorum. | MinQuorum fast-exit, deadline-bounded graceful degradation, fail-fast on impossible quorum, early context cancellation of slower in-flight tasks, custom aggregation folding, and atomic telemetry. |
 | **Adaptive Concurrency Limiter** (`pkg/concurrency/adaptivelimit`) | Dynamic auto-tuning concurrency limit based on live latency feedback (TCP Vegas & Netflix Gradient2). | Replaces fragile static bulkheads with dynamic Little's Law feedback. Expands capacity during low latency and automatically throttles during congestion/GC pauses, sliding-window min-RTT tracking, bounded wait queue, and zero-allocation updates (380M+ ops/sec). |
 | **Future & Promise** (`pkg/concurrency/future`) | Type-safe asynchronous computation with monadic chaining and combinators. | Thread-safe zero-contention memoization (23M+ ops/sec), `Promise.Resolve()` / `Reject()`, monadic `.Then()` / `.Catch()`, non-blocking `.Done()`, context-aware `.Get()`, and async combinators (`All` fail-fast, `Any` aggregate-error, `Race` fastest-replica, `AllSettled`). |
+| **Work-Stealing Scheduler** (`pkg/concurrency/workstealing`) | Multi-core task scheduler with per-worker double-ended queues and randomized batch stealing. | Power-of-Two-Choices routing, cache-local LIFO `PopBottom` & FIFO half-batch `StealBatch`, context-aware fork-join `Spawn()`, generic `SubmitAsync` / `ParallelMap` / `ParallelForEach`, panic recovery, and zero-busy-wait parking. |
 
 ### Idiomatic & GoF Design Patterns
 
@@ -319,6 +334,10 @@ BenchmarkLimiter_Gradient_Update-10          382247167          3.1 ns/op       
 BenchmarkSaga_Success-10                       2898758        411.4 ns/op        856 B/op          7 allocs/op
 BenchmarkSaga_CompensateOnFailure-10           1528015        798.6 ns/op       1832 B/op         15 allocs/op
 BenchmarkSaga_ConcurrentStepGroups-10          1579855        775.2 ns/op       1544 B/op         18 allocs/op
+BenchmarkDeque_PushPopBottom-10               43363773         27.6 ns/op          0 B/op          0 allocs/op
+BenchmarkDeque_StealBatch-10                   5026946        239.1 ns/op          0 B/op          0 allocs/op
+BenchmarkScheduler_ParallelSubmit-10           2078265        552.7 ns/op          0 B/op          0 allocs/op
+BenchmarkScheduler_RecursiveSpawn-10             89515      13544.0 ns/op          0 B/op          0 allocs/op
 BenchmarkWorkerPool-10                            2457     481460 ns/op       4363 B/op         16 allocs/op
 BenchmarkUnboundedGoroutines-10                   3879     294619 ns/op      40059 B/op       2001 allocs/op
 ```
