@@ -26,6 +26,7 @@
   - [11. Adaptive Concurrency Limiting (TCP Vegas & Gradient2)](#11-adaptive-concurrency-limiting-tcp-vegas--gradient2)
   - [12. Future & Promise with Async Combinators](#12-future--promise-with-async-combinators)
   - [13. Work-Stealing Task Scheduler](#13-work-stealing-task-scheduler)
+  - [14. Hashed Timing Wheel (High-Resolution Timer Facility)](#14-hashed-timing-wheel-high-resolution-timer-facility)
 - [Catalog of Patterns](#-catalog-of-patterns)
   - [Concurrency Primitives](#concurrency-primitives)
   - [Idiomatic & GoF Design Patterns](#idiomatic--gof-design-patterns)
@@ -262,6 +263,23 @@ flowchart TD
     W1 -->|Execute First & Push Surplus| D1
 ```
 
+### 14. Hashed Timing Wheel (High-Resolution Timer Facility)
+```mermaid
+flowchart TD
+    Sched["Producer / Caller"] -->|Schedule(delay)| Target{"Target Slot Calc:<br/>slot = (curr + delay/tick) & mask"}
+    Target -->|O(1) Insert| B["Slot Bucket (Doubly-Linked List)"]
+    Ticker["Clock Ticker Loop (tick = 10ms)"] -->|Advancing CurrentTick| Scan["Process Current Slot"]
+    Scan --> B
+    B -->|targetTick <= currentTick| Expired["Flush Expired Timers"]
+    B -->|targetTick > currentTick| Retain["Retain Multi-Round Timers"]
+    Expired --> Dispatcher{"Task Queue Dispatcher"}
+    Dispatcher -->|Bounded Buffer| WP["Worker Pool Goroutines"]
+    WP --> Task1["Execute User Task"]
+    WP -->|interval > 0| Resched["Re-Arm Periodic Timer & Insert Next Slot"]
+    Resched --> Target
+    Cancel["Caller Stop() / Ctx Cancel"] -->|O(1) Unlink| B
+```
+
 ---
 
 ## 📦 Catalog of Patterns
@@ -284,6 +302,7 @@ flowchart TD
 | **Adaptive Concurrency Limiter** (`pkg/concurrency/adaptivelimit`) | Dynamic auto-tuning concurrency limit based on live latency feedback (TCP Vegas & Netflix Gradient2). | Replaces fragile static bulkheads with dynamic Little's Law feedback. Expands capacity during low latency and automatically throttles during congestion/GC pauses, sliding-window min-RTT tracking, bounded wait queue, and zero-allocation updates (380M+ ops/sec). |
 | **Future & Promise** (`pkg/concurrency/future`) | Type-safe asynchronous computation with monadic chaining and combinators. | Thread-safe zero-contention memoization (23M+ ops/sec), `Promise.Resolve()` / `Reject()`, monadic `.Then()` / `.Catch()`, non-blocking `.Done()`, context-aware `.Get()`, and async combinators (`All` fail-fast, `Any` aggregate-error, `Race` fastest-replica, `AllSettled`). |
 | **Work-Stealing Scheduler** (`pkg/concurrency/workstealing`) | Multi-core task scheduler with per-worker double-ended queues and randomized batch stealing. | Power-of-Two-Choices routing, cache-local LIFO `PopBottom` & FIFO half-batch `StealBatch`, context-aware fork-join `Spawn()`, generic `SubmitAsync` / `ParallelMap` / `ParallelForEach`, panic recovery, and zero-busy-wait parking. |
+| **Hashed Timing Wheel** (`pkg/concurrency/timingwheel`) | High-resolution, low-overhead timer facility for millions of concurrent deadlines and heartbeats (Varghese & Lauck). | O(1) scheduling, cancellation (`Stop()`), and re-arming (`Reset()`), fine-grained per-slot bucket mutexes, multi-round circular slots, non-blocking worker pool dispatcher, periodic recurring timers, context cancellation, panic recovery, and atomic telemetry. |
 
 ### Idiomatic & GoF Design Patterns
 
@@ -338,6 +357,8 @@ BenchmarkDeque_PushPopBottom-10               43363773         27.6 ns/op       
 BenchmarkDeque_StealBatch-10                   5026946        239.1 ns/op          0 B/op          0 allocs/op
 BenchmarkScheduler_ParallelSubmit-10           2078265        552.7 ns/op          0 B/op          0 allocs/op
 BenchmarkScheduler_RecursiveSpawn-10             89515      13544.0 ns/op          0 B/op          0 allocs/op
+BenchmarkTimingWheel_Schedule_Stop-10          6942525        153.5 ns/op        376 B/op          4 allocs/op
+BenchmarkTimingWheel_Schedule_Parallel-10      2388354        509.9 ns/op        376 B/op          4 allocs/op
 BenchmarkWorkerPool-10                            2457     481460 ns/op       4363 B/op         16 allocs/op
 BenchmarkUnboundedGoroutines-10                   3879     294619 ns/op      40059 B/op       2001 allocs/op
 ```

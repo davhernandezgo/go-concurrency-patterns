@@ -21,6 +21,7 @@ import (
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/retry"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/scattergather"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/singleflight"
+	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/timingwheel"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/workerpool"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/workstealing"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/patterns/functionaloptions"
@@ -52,6 +53,7 @@ func main() {
 	runAdaptiveLimitDemo()
 	runFutureDemo()
 	runWorkStealingDemo()
+	runTimingWheelDemo()
 
 	fmt.Println("\n✨ All pattern demonstrations finished successfully!")
 }
@@ -744,4 +746,60 @@ func runWorkStealingDemo() {
 		log.Fatalf("ParallelMap failed: %v", err)
 	}
 	fmt.Printf("    Mapped Results: %v\n", results)
+}
+
+func runTimingWheelDemo() {
+	fmt.Println("\n--- [19] Concurrency: Hashed Timing Wheel (High-Resolution Timer Facility) ---")
+
+	tw, err := timingwheel.New(
+		timingwheel.WithTick(5*time.Millisecond),
+		timingwheel.WithWheelSize(64),
+		timingwheel.WithWorkers(4),
+	)
+	if err != nil {
+		log.Fatalf("timingwheel.New failed: %v", err)
+	}
+	defer func() { _ = tw.Stop() }()
+
+	// Scenario 1: O(1) Timer Scheduling & Speculative Cancellation (Heartbeat/SLA Monitor)
+	fmt.Println(" -> [Scenario 1] SLA Timeout Guard with O(1) Cancellation:")
+	slaTimer, err := tw.Schedule(50*time.Millisecond, func(ctx context.Context) {
+		fmt.Println("    [SLA ALERT] Request breached 50ms SLA deadline!")
+	})
+	if err != nil {
+		log.Fatalf("tw.Schedule failed: %v", err)
+	}
+
+	// Simulating fast microservice operation completing in 10ms
+	time.Sleep(10 * time.Millisecond)
+	if stopped := slaTimer.Stop(); stopped {
+		fmt.Println("    Fast request completed in 10ms. SLA timer cancelled in O(1) before firing.")
+	}
+
+	// Scenario 2: Multi-Round Circular Execution
+	fmt.Println("\n -> [Scenario 2] Multi-Round Timer (Delay exceeding total wheel span):")
+	start := time.Now()
+	wheelSpan := tw.Tick() * time.Duration(tw.WheelSize())
+	multiRoundTimer, _ := tw.Schedule(wheelSpan*2, func(ctx context.Context) {
+		fmt.Printf("    Multi-Round Task executed successfully after %v (Wheel Span: %v)\n",
+			time.Since(start).Round(time.Millisecond), wheelSpan)
+	})
+	<-multiRoundTimer.Done()
+
+	// Scenario 3: Periodic Recurring Telemetry Heartbeat
+	fmt.Println("\n -> [Scenario 3] Periodic Recurring Telemetry Heartbeat (15ms cadence):")
+	var heartbeatCount int
+	heartbeatTimer, _ := tw.SchedulePeriodic(15*time.Millisecond, func(ctx context.Context) {
+		heartbeatCount++
+		fmt.Printf("    [Heartbeat #%d] Cluster node alive at %s\n",
+			heartbeatCount, time.Now().Format("15:04:05.000"))
+	})
+
+	time.Sleep(50 * time.Millisecond)
+	heartbeatTimer.Stop()
+	fmt.Println("    Heartbeat stopped gracefully.")
+
+	stats := tw.Stats()
+	fmt.Printf("\n    Timing Wheel Telemetry: %d Scheduled | %d Expired | %d Cancelled\n",
+		stats.TotalScheduled, stats.TotalExpired, stats.TotalCancelled)
 }
