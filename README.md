@@ -27,6 +27,7 @@
   - [12. Future & Promise with Async Combinators](#12-future--promise-with-async-combinators)
   - [13. Work-Stealing Task Scheduler](#13-work-stealing-task-scheduler)
   - [14. Hashed Timing Wheel (High-Resolution Timer Facility)](#14-hashed-timing-wheel-high-resolution-timer-facility)
+  - [15. LMAX Disruptor (Lock-Free Ring Buffer & Diamond DAG)](#15-lmax-disruptor-lock-free-ring-buffer--diamond-dag)
 - [Catalog of Patterns](#-catalog-of-patterns)
   - [Concurrency Primitives](#concurrency-primitives)
   - [Idiomatic & GoF Design Patterns](#idiomatic--gof-design-patterns)
@@ -280,6 +281,42 @@ flowchart TD
     Cancel["Caller Stop() / Ctx Cancel"] -->|O(1) Unlink| B
 ```
 
+### 15. LMAX Disruptor (Lock-Free Ring Buffer & Diamond DAG)
+```mermaid
+flowchart TD
+    subgraph Producers ["Publishers"]
+        P1["Producer Goroutine 1"]
+        P2["Producer Goroutine N"]
+    end
+
+    subgraph Sequencer ["Sequencer & Cache-Line Padded Cursor"]
+        CAS{"CAS Claim (Multi) / Next (Single)"}
+        SeqBarrier["Sequence Barrier"]
+    end
+
+    subgraph RingBuffer ["Pre-Allocated RingBuffer[T] (Power of 2)"]
+        RB["[0] | [1] | [2] | [3] | ... | [2^N - 1]<br/>Bitwise Masking: index = seq & mask<br/>Zero GC Allocations in Steady-State"]
+    end
+
+    subgraph DiamondDAG ["Diamond Dependency Processing DAG"]
+        direction TB
+        subgraph Stage1 ["Stage 1: Parallel Consumers"]
+            C1["Journaler<br/>(WAL Persistence)"]
+            C2["Replicator<br/>(Standby Sync)"]
+        end
+        subgraph Stage2 ["Stage 2: Dependent Consumer"]
+            C3["Business Logic Matching Engine<br/>(Blocked until min(C1, C2) >= seq)"]
+        end
+    end
+
+    P1 & P2 -->|Next(n)| CAS
+    CAS -->|Slot Indexed| RB
+    P1 & P2 -->|Publish(seq)| SeqBarrier
+    SeqBarrier -->|WaitStrategy| C1 & C2
+    C1 & C2 -->|Barrier.WaitFor(seq)| C3
+    C3 -.->|Gating Sequence (Prevents Overwrite)| CAS
+```
+
 ---
 
 ## 📦 Catalog of Patterns
@@ -303,6 +340,7 @@ flowchart TD
 | **Future & Promise** (`pkg/concurrency/future`) | Type-safe asynchronous computation with monadic chaining and combinators. | Thread-safe zero-contention memoization (23M+ ops/sec), `Promise.Resolve()` / `Reject()`, monadic `.Then()` / `.Catch()`, non-blocking `.Done()`, context-aware `.Get()`, and async combinators (`All` fail-fast, `Any` aggregate-error, `Race` fastest-replica, `AllSettled`). |
 | **Work-Stealing Scheduler** (`pkg/concurrency/workstealing`) | Multi-core task scheduler with per-worker double-ended queues and randomized batch stealing. | Power-of-Two-Choices routing, cache-local LIFO `PopBottom` & FIFO half-batch `StealBatch`, context-aware fork-join `Spawn()`, generic `SubmitAsync` / `ParallelMap` / `ParallelForEach`, panic recovery, and zero-busy-wait parking. |
 | **Hashed Timing Wheel** (`pkg/concurrency/timingwheel`) | High-resolution, low-overhead timer facility for millions of concurrent deadlines and heartbeats (Varghese & Lauck). | O(1) scheduling, cancellation (`Stop()`), and re-arming (`Reset()`), fine-grained per-slot bucket mutexes, multi-round circular slots, non-blocking worker pool dispatcher, periodic recurring timers, context cancellation, panic recovery, and atomic telemetry. |
+| **LMAX Disruptor** (`pkg/concurrency/disruptor`) | Mechanical sympathy lock-free ring buffer for ultra-high-throughput inter-thread event messaging with complex dependency graphs. | Cache-line padded atomic 64-bit sequences (false sharing prevention), power-of-two pre-allocated circular buffer with bitwise masking, single-producer & multi-producer CAS sequencers, wait strategies (`BusySpin`, `Yield`, `Sleeping`, `Blocking`), sequence barriers, Diamond DAG dependencies (e.g. parallel Journaler + Replicator -> Business Matching Engine), contiguous batch processing, zero-allocation steady state (14M+ ops/sec), and graceful drain. |
 
 ### Idiomatic & GoF Design Patterns
 
@@ -359,6 +397,10 @@ BenchmarkScheduler_ParallelSubmit-10           2078265        552.7 ns/op       
 BenchmarkScheduler_RecursiveSpawn-10             89515      13544.0 ns/op          0 B/op          0 allocs/op
 BenchmarkTimingWheel_Schedule_Stop-10          6942525        153.5 ns/op        376 B/op          4 allocs/op
 BenchmarkTimingWheel_Schedule_Parallel-10      2388354        509.9 ns/op        376 B/op          4 allocs/op
+BenchmarkSingleProducer_PublishConsume-10     17445219         70.8 ns/op          0 B/op          0 allocs/op
+BenchmarkMultiProducer_ParallelPublish-10      5850979        228.7 ns/op          0 B/op          0 allocs/op
+BenchmarkBatchPublish_PublishConsume-10        3362719        387.4 ns/op         11 B/op          1 allocs/op
+BenchmarkDiamondPipeline-10                    8456863        123.7 ns/op          0 B/op          0 allocs/op
 BenchmarkWorkerPool-10                            2457     481460 ns/op       4363 B/op         16 allocs/op
 BenchmarkUnboundedGoroutines-10                   3879     294619 ns/op      40059 B/op       2001 allocs/op
 ```

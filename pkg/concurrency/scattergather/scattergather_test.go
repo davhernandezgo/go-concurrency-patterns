@@ -131,15 +131,19 @@ func TestScatterGather_ImpossibleQuorumEarlyAbort(t *testing.T) {
 	ctx := context.Background()
 
 	var slowCancelled atomic.Bool
+	slowStarted := make(chan struct{})
 
 	tasks := []Task[string]{
 		func(ctx context.Context) (string, error) {
+			<-slowStarted
 			return "", errors.New("cluster-a network partition")
 		},
 		func(ctx context.Context) (string, error) {
+			<-slowStarted
 			return "", errors.New("cluster-b timeout")
 		},
 		func(ctx context.Context) (string, error) {
+			close(slowStarted)
 			select {
 			case <-time.After(400 * time.Millisecond):
 				return "ok", nil
@@ -165,8 +169,15 @@ func TestScatterGather_ImpossibleQuorumEarlyAbort(t *testing.T) {
 		t.Fatalf("fail-fast aborted too slowly: %v (expected < 100ms)", elapsed)
 	}
 
-	time.Sleep(20 * time.Millisecond)
-	if !slowCancelled.Load() {
+	var cancelled bool
+	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); {
+		if slowCancelled.Load() {
+			cancelled = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !cancelled {
 		t.Errorf("expected slow task to be cancelled on impossible quorum abort")
 	}
 

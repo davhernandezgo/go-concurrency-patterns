@@ -12,6 +12,7 @@ import (
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/adaptivelimit"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/bulkhead"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/circuitbreaker"
+	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/disruptor"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/fanout"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/future"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/hedged"
@@ -54,6 +55,7 @@ func main() {
 	runFutureDemo()
 	runWorkStealingDemo()
 	runTimingWheelDemo()
+	runDisruptorDemo()
 
 	fmt.Println("\n✨ All pattern demonstrations finished successfully!")
 }
@@ -802,4 +804,89 @@ func runTimingWheelDemo() {
 	stats := tw.Stats()
 	fmt.Printf("\n    Timing Wheel Telemetry: %d Scheduled | %d Expired | %d Cancelled\n",
 		stats.TotalScheduled, stats.TotalExpired, stats.TotalCancelled)
+}
+
+func runDisruptorDemo() {
+	fmt.Println("\n--- [20] Concurrency: LMAX Disruptor (Lock-Free Ring Buffer & Diamond Dependency DAG) ---")
+
+	type TradeEvent struct {
+		OrderID    int64
+		Symbol     string
+		Price      float64
+		Shares     int
+		Journaled  bool
+		Replicated bool
+	}
+
+	d, err := disruptor.New[*TradeEvent](
+		disruptor.WithBufferSize[*TradeEvent](1024),
+		disruptor.WithProducerType[*TradeEvent](disruptor.ProducerTypeSingle),
+		disruptor.WithWaitStrategy[*TradeEvent](disruptor.NewYieldWaitStrategy()),
+	)
+	if err != nil {
+		log.Fatalf("disruptor.New failed: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Scenario 1 & 2: Diamond Dependency Pipeline
+	// Parallel Stage 1: Journaler (WAL persistence) & Replicator (Network standby)
+	journaler := disruptor.EventHandlerFunc[*TradeEvent](func(ctx context.Context, e *TradeEvent, seq int64, end bool) error {
+		e.Journaled = true
+		return nil
+	})
+	replicator := disruptor.EventHandlerFunc[*TradeEvent](func(ctx context.Context, e *TradeEvent, seq int64, end bool) error {
+		e.Replicated = true
+		return nil
+	})
+
+	stage1, err := d.HandleEventsWith(journaler, replicator)
+	if err != nil {
+		log.Fatalf("HandleEventsWith failed: %v", err)
+	}
+
+	// Dependent Stage 2: Business Order Matching Engine (blocked until Journaled AND Replicated)
+	var processedCount int64
+	matchingDone := make(chan struct{})
+	totalOrders := 5
+
+	matchingEngine := disruptor.EventHandlerFunc[*TradeEvent](func(ctx context.Context, e *TradeEvent, seq int64, end bool) error {
+		if !e.Journaled || !e.Replicated {
+			log.Fatalf("CRITICAL: Order %d reached matching engine before journal/replication!", e.OrderID)
+		}
+		processedCount++
+		fmt.Printf("    [Matching Engine] Order #%d matched: %s %d shares @ $%.2f (seq=%d, endOfBatch=%v)\n",
+			e.OrderID, e.Symbol, e.Shares, e.Price, seq, end)
+		if processedCount == int64(totalOrders) {
+			close(matchingDone)
+		}
+		return nil
+	})
+
+	if _, err := stage1.Then(matchingEngine); err != nil {
+		log.Fatalf("stage1.Then failed: %v", err)
+	}
+
+	if err := d.Start(context.Background()); err != nil {
+		log.Fatalf("d.Start failed: %v", err)
+	}
+
+	fmt.Println(" -> [Scenario 1] High-Frequency Trading Orders in Diamond Topology:")
+	orders := []*TradeEvent{
+		{OrderID: 101, Symbol: "NVDA", Price: 145.20, Shares: 50},
+		{OrderID: 102, Symbol: "GOOGL", Price: 178.60, Shares: 100},
+		{OrderID: 103, Symbol: "AAPL", Price: 228.40, Shares: 80},
+		{OrderID: 104, Symbol: "MSFT", Price: 425.10, Shares: 40},
+		{OrderID: 105, Symbol: "AMZN", Price: 198.80, Shares: 120},
+	}
+
+	for _, order := range orders {
+		if _, err := d.Publish(order); err != nil {
+			log.Fatalf("Publish failed: %v", err)
+		}
+	}
+
+	<-matchingDone
+	fmt.Printf("\n    Disruptor Telemetry: Cursor=%d | RemainingCapacity=%d\n",
+		d.Cursor(), d.RemainingCapacity())
+	fmt.Println("    Diamond dependency validated: All orders journaled + replicated prior to matching.")
 }
