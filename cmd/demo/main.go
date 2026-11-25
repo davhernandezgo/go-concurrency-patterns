@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"time"
 
+	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/actor"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/adaptivelimit"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/bulkhead"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/circuitbreaker"
@@ -56,6 +57,7 @@ func main() {
 	runWorkStealingDemo()
 	runTimingWheelDemo()
 	runDisruptorDemo()
+	runActorDemo()
 
 	fmt.Println("\n✨ All pattern demonstrations finished successfully!")
 }
@@ -889,4 +891,63 @@ func runDisruptorDemo() {
 	fmt.Printf("\n    Disruptor Telemetry: Cursor=%d | RemainingCapacity=%d\n",
 		d.Cursor(), d.RemainingCapacity())
 	fmt.Println("    Diamond dependency validated: All orders journaled + replicated prior to matching.")
+}
+
+func runActorDemo() {
+	fmt.Println("\n--- [21] Concurrency: Actor Model (Typed Mailboxes & Supervision Trees) ---")
+
+	sys := actor.NewSystem(actor.WithDeadLetterHandler(func(dl actor.DeadLetter) {
+		fmt.Printf("    [DeadLetter] actor=%s reason=%v\n", dl.ActorName, dl.Reason)
+	}))
+	defer func() { _ = sys.Shutdown(context.Background()) }()
+
+	type accountCmd struct {
+		op     string
+		amount int
+		reply  func(int, error)
+	}
+
+	ledger, err := actor.Spawn(sys, "ledger-actor", func() actor.Handler[accountCmd] {
+		balance := 100
+		return func(ctx *actor.Context[accountCmd], cmd accountCmd) error {
+			switch cmd.op {
+			case "deposit":
+				balance += cmd.amount
+				cmd.reply(balance, nil)
+			case "corrupt":
+				panic("simulated state corruption")
+			case "balance":
+				cmd.reply(balance, nil)
+			}
+			return nil
+		}
+	},
+		actor.WithMailboxSize[accountCmd](64),
+		actor.WithSupervisor[accountCmd](actor.OneForOneStrategy(3, 5*time.Second, actor.AlwaysRestart)),
+		actor.WithLifecycleHooks(actor.LifecycleHooks[accountCmd]{
+			PreRestart: func(ctx *actor.Context[accountCmd], reason error) {
+				fmt.Printf("    [Supervisor] Restarting '%s' after failure: %v\n", ctx.Name(), reason)
+			},
+		}),
+	)
+	if err != nil {
+		log.Fatalf("actor.Spawn failed: %v", err)
+	}
+
+	bal, _ := actor.Ask(context.Background(), ledger, func(r func(int, error)) accountCmd {
+		return accountCmd{op: "deposit", amount: 50, reply: r}
+	})
+	fmt.Printf("    [Tell/Ask] Balance after +50 deposit: $%d\n", bal)
+
+	_, crashErr := actor.Ask(context.Background(), ledger, func(r func(int, error)) accountCmd {
+		return accountCmd{op: "corrupt", reply: r}
+	})
+	fmt.Printf("    [Fault Isolation] Caught panic cleanly: %v\n", crashErr)
+
+	resetBal, _ := actor.Ask(context.Background(), ledger, func(r func(int, error)) accountCmd {
+		return accountCmd{op: "balance", reply: r}
+	})
+	stats := ledger.Stats()
+	fmt.Printf("    [Recovered State] Balance after supervised restart: $%d (Restarts=%d, Panics=%d)\n",
+		resetBal, stats.Restarts, stats.Panics)
 }

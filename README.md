@@ -28,6 +28,7 @@
   - [13. Work-Stealing Task Scheduler](#13-work-stealing-task-scheduler)
   - [14. Hashed Timing Wheel (High-Resolution Timer Facility)](#14-hashed-timing-wheel-high-resolution-timer-facility)
   - [15. LMAX Disruptor (Lock-Free Ring Buffer & Diamond DAG)](#15-lmax-disruptor-lock-free-ring-buffer--diamond-dag)
+  - [16. Actor Model (Typed Mailboxes & Supervision Trees)](#16-actor-model-typed-mailboxes--supervision-trees)
 - [Catalog of Patterns](#-catalog-of-patterns)
   - [Concurrency Primitives](#concurrency-primitives)
   - [Idiomatic & GoF Design Patterns](#idiomatic--gof-design-patterns)
@@ -317,6 +318,20 @@ flowchart TD
     C3 -.->|Gating Sequence (Prevents Overwrite)| CAS
 ```
 
+### 16. Actor Model (Typed Mailboxes & Supervision Trees)
+```mermaid
+flowchart TD
+    Caller["Producers / Callers"] -->|"Tell / TryTell / Ask"| MB["Bounded Typed Mailbox<br/>(Block | Reject | DropNewest | DropOldest)"]
+    MB -->|"Full / Stopped"| DLQ["Dead Letter Handler & Metrics"]
+    MB -->|"FIFO Single-Writer Loop"| Loop["Actor Goroutine<br/>(Isolated Closure State)"]
+    Loop -->|"Success + Ask Reply"| Caller
+    Loop -->|"Error or Recovered Panic"| Sup{"Supervisor Strategy<br/>(Sliding-Window Restart Budget)"}
+    Sup -->|"DirectiveResume"| Loop
+    Sup -->|"DirectiveRestart<br/>(PreRestart -> Factory -> PreStart)"| Loop
+    Sup -->|"DirectiveStop"| Term["Stop Children & PostStop"]
+    Sup -->|"DirectiveEscalate"| Parent["Parent Supervisor"]
+```
+
 ---
 
 ## 📦 Catalog of Patterns
@@ -341,6 +356,7 @@ flowchart TD
 | **Work-Stealing Scheduler** (`pkg/concurrency/workstealing`) | Multi-core task scheduler with per-worker double-ended queues and randomized batch stealing. | Power-of-Two-Choices routing, cache-local LIFO `PopBottom` & FIFO half-batch `StealBatch`, context-aware fork-join `Spawn()`, generic `SubmitAsync` / `ParallelMap` / `ParallelForEach`, panic recovery, and zero-busy-wait parking. |
 | **Hashed Timing Wheel** (`pkg/concurrency/timingwheel`) | High-resolution, low-overhead timer facility for millions of concurrent deadlines and heartbeats (Varghese & Lauck). | O(1) scheduling, cancellation (`Stop()`), and re-arming (`Reset()`), fine-grained per-slot bucket mutexes, multi-round circular slots, non-blocking worker pool dispatcher, periodic recurring timers, context cancellation, panic recovery, and atomic telemetry. |
 | **LMAX Disruptor** (`pkg/concurrency/disruptor`) | Mechanical sympathy lock-free ring buffer for ultra-high-throughput inter-thread event messaging with complex dependency graphs. | Cache-line padded atomic 64-bit sequences (false sharing prevention), power-of-two pre-allocated circular buffer with bitwise masking, single-producer & multi-producer CAS sequencers, wait strategies (`BusySpin`, `Yield`, `Sleeping`, `Blocking`), sequence barriers, Diamond DAG dependencies (e.g. parallel Journaler + Replicator -> Business Matching Engine), contiguous batch processing, zero-allocation steady state (14M+ ops/sec), and graceful drain. |
+| **Actor Model** (`pkg/concurrency/actor`) | Fault-tolerant message-driven concurrency with isolated state, bounded mailboxes, and hierarchical supervision trees. | Generic `Tell`/`TryTell` & typed `Ask` request-reply, 4 overflow strategies (`Block`, `Reject`, `DropNewest`, `DropOldest`), automatic panic recovery (`*PanicError`), `OneForOne` supervision (`Resume`, `Restart`, `Stop`, `Escalate`) with sliding-window restart limits & exponential backoff, parent-child cascade shutdown, dead-letter telemetry, and zero-allocation `Tell` fast path (~4.6M msg/sec). |
 
 ### Idiomatic & GoF Design Patterns
 
@@ -401,6 +417,10 @@ BenchmarkSingleProducer_PublishConsume-10     17445219         70.8 ns/op       
 BenchmarkMultiProducer_ParallelPublish-10      5850979        228.7 ns/op          0 B/op          0 allocs/op
 BenchmarkBatchPublish_PublishConsume-10        3362719        387.4 ns/op         11 B/op          1 allocs/op
 BenchmarkDiamondPipeline-10                    8456863        123.7 ns/op          0 B/op          0 allocs/op
+BenchmarkActor_Tell-10                         5952658        215.3 ns/op          0 B/op          0 allocs/op
+BenchmarkActor_Tell_Parallel-10                5983480        200.8 ns/op          0 B/op          0 allocs/op
+BenchmarkActor_Ask_RoundTrip-10                1430326       1314.0 ns/op        216 B/op          5 allocs/op
+BenchmarkActor_DropOldest_Overflow-10          4581324        260.4 ns/op          7 B/op          0 allocs/op
 BenchmarkWorkerPool-10                            2457     481460 ns/op       4363 B/op         16 allocs/op
 BenchmarkUnboundedGoroutines-10                   3879     294619 ns/op      40059 B/op       2001 allocs/op
 ```
