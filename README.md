@@ -29,6 +29,7 @@
   - [14. Hashed Timing Wheel (High-Resolution Timer Facility)](#14-hashed-timing-wheel-high-resolution-timer-facility)
   - [15. LMAX Disruptor (Lock-Free Ring Buffer & Diamond DAG)](#15-lmax-disruptor-lock-free-ring-buffer--diamond-dag)
   - [16. Actor Model (Typed Mailboxes & Supervision Trees)](#16-actor-model-typed-mailboxes--supervision-trees)
+  - [17. Group-Commit Micro-Batcher (Size, Weight & Linger Coalescing)](#17-group-commit-micro-batcher-size-weight--linger-coalescing)
 - [Catalog of Patterns](#-catalog-of-patterns)
   - [Concurrency Primitives](#concurrency-primitives)
   - [Idiomatic & GoF Design Patterns](#idiomatic--gof-design-patterns)
@@ -332,6 +333,18 @@ flowchart TD
     Sup -->|"DirectiveEscalate"| Parent["Parent Supervisor"]
 ```
 
+### 17. Group-Commit Micro-Batcher (Size, Weight & Linger Coalescing)
+```mermaid
+flowchart TD
+    Producers["Concurrent Callers<br/>(Execute / Submit / TrySubmit)"] -->|"Backpressure Policy<br/>(Block | Reject | DropOldest)"| Ring["Bounded Circular Ring Queue"]
+    Ring -->|"Count >= MaxBatchSize"| Coord{"Batch Coordinator<br/>(Dual-Trigger + Linger Timer)"}
+    Ring -->|"Weight >= MaxBatchWeight"| Coord
+    Ring -->|"MaxWait Linger Expired"| Coord
+    Ring -->|"Manual Flush / Shutdown"| Coord
+    Coord -->|"Acquire Flush Slot (Semaphore)"| Workers["Concurrent Flush Workers<br/>(Panic Recovery + Result Fan-Out)"]
+    Workers -->|"Per-Item R / error"| Producers
+```
+
 ---
 
 ## 📦 Catalog of Patterns
@@ -357,6 +370,7 @@ flowchart TD
 | **Hashed Timing Wheel** (`pkg/concurrency/timingwheel`) | High-resolution, low-overhead timer facility for millions of concurrent deadlines and heartbeats (Varghese & Lauck). | O(1) scheduling, cancellation (`Stop()`), and re-arming (`Reset()`), fine-grained per-slot bucket mutexes, multi-round circular slots, non-blocking worker pool dispatcher, periodic recurring timers, context cancellation, panic recovery, and atomic telemetry. |
 | **LMAX Disruptor** (`pkg/concurrency/disruptor`) | Mechanical sympathy lock-free ring buffer for ultra-high-throughput inter-thread event messaging with complex dependency graphs. | Cache-line padded atomic 64-bit sequences (false sharing prevention), power-of-two pre-allocated circular buffer with bitwise masking, single-producer & multi-producer CAS sequencers, wait strategies (`BusySpin`, `Yield`, `Sleeping`, `Blocking`), sequence barriers, Diamond DAG dependencies (e.g. parallel Journaler + Replicator -> Business Matching Engine), contiguous batch processing, zero-allocation steady state (14M+ ops/sec), and graceful drain. |
 | **Actor Model** (`pkg/concurrency/actor`) | Fault-tolerant message-driven concurrency with isolated state, bounded mailboxes, and hierarchical supervision trees. | Generic `Tell`/`TryTell` & typed `Ask` request-reply, 4 overflow strategies (`Block`, `Reject`, `DropNewest`, `DropOldest`), automatic panic recovery (`*PanicError`), `OneForOne` supervision (`Resume`, `Restart`, `Stop`, `Escalate`) with sliding-window restart limits & exponential backoff, parent-child cascade shutdown, dead-letter telemetry, and zero-allocation `Tell` fast path (~4.6M msg/sec). |
+| **Group-Commit Micro-Batcher** (`pkg/concurrency/batcher`) | High-throughput request coalescing and adaptive micro-batching for WAL group commits, bulk DB writes, and telemetry sinks. | Generic `Execute` synchronous group-commit & `Submit`/`TrySubmit` async paths (`0 allocs/op`), dual-trigger flushing (`MaxBatchSize`, `MaxBatchWeight` custom sizer, and `MaxWait` linger timer), bounded circular ring buffer with `Block`/`Reject`/`DropOldest` backpressure, concurrent flush semaphore, context cancellation skip, panic recovery, `Flush` barriers, and graceful `Shutdown` drain. |
 
 ### Idiomatic & GoF Design Patterns
 
@@ -421,6 +435,9 @@ BenchmarkActor_Tell-10                         5952658        215.3 ns/op       
 BenchmarkActor_Tell_Parallel-10                5983480        200.8 ns/op          0 B/op          0 allocs/op
 BenchmarkActor_Ask_RoundTrip-10                1430326       1314.0 ns/op        216 B/op          5 allocs/op
 BenchmarkActor_DropOldest_Overflow-10          4581324        260.4 ns/op          7 B/op          0 allocs/op
+BenchmarkBatcher_Submit_Async-10              21509680         48.4 ns/op         10 B/op          0 allocs/op
+BenchmarkBatcher_Execute_GroupCommit_Parallel-10 825765      2550.0 ns/op        224 B/op          2 allocs/op
+BenchmarkBatcher_TrySubmit_DropOldest-10       8034760        131.2 ns/op         16 B/op          0 allocs/op
 BenchmarkWorkerPool-10                            2457     481460 ns/op       4363 B/op         16 allocs/op
 BenchmarkUnboundedGoroutines-10                   3879     294619 ns/op      40059 B/op       2001 allocs/op
 ```

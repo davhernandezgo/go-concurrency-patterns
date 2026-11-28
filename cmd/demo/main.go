@@ -11,6 +11,7 @@ import (
 
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/actor"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/adaptivelimit"
+	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/batcher"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/bulkhead"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/circuitbreaker"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/disruptor"
@@ -58,6 +59,7 @@ func main() {
 	runTimingWheelDemo()
 	runDisruptorDemo()
 	runActorDemo()
+	runBatcherDemo()
 
 	fmt.Println("\n✨ All pattern demonstrations finished successfully!")
 }
@@ -950,4 +952,59 @@ func runActorDemo() {
 	stats := ledger.Stats()
 	fmt.Printf("    [Recovered State] Balance after supervised restart: $%d (Restarts=%d, Panics=%d)\n",
 		resetBal, stats.Restarts, stats.Panics)
+}
+
+func runBatcherDemo() {
+	fmt.Println("\n--- [22] Concurrency: Group-Commit Micro-Batcher (Size, Weight & Linger Coalescing) ---")
+
+	type walWrite struct {
+		key   string
+		bytes int
+	}
+
+	var batchNum int
+	bat, err := batcher.New(func(ctx context.Context, writes []walWrite) ([]uint64, error) {
+		batchNum++
+		lsns := make([]uint64, len(writes))
+		for i := range writes {
+			lsns[i] = uint64(batchNum*100 + i + 1)
+		}
+		fmt.Printf("    [WAL Group Commit #%d] Flushed %d writes in 1 fsync\n", batchNum, len(writes))
+		return lsns, nil
+	},
+		batcher.WithMaxBatchSize[walWrite, uint64](4),
+		batcher.WithMaxBatchWeight[walWrite, uint64](256, func(w walWrite) int { return w.bytes }),
+		batcher.WithMaxWait[walWrite, uint64](15*time.Millisecond),
+		batcher.WithMaxConcurrentFlushes[walWrite, uint64](1),
+	)
+	if err != nil {
+		log.Fatalf("batcher.New failed: %v", err)
+	}
+	defer func() { _ = bat.Shutdown(context.Background()) }()
+
+	// Concurrent callers coalesce into shared fsync batches via Execute.
+	errCh := make(chan error, 6)
+	for i := 1; i <= 6; i++ {
+		i := i
+		go func() {
+			lsn, err := bat.Execute(context.Background(), walWrite{
+				key:   fmt.Sprintf("order-%d", i),
+				bytes: 64,
+			})
+			if err == nil {
+				fmt.Printf("    [Caller %d] Committed at LSN=%d\n", i, lsn)
+			}
+			errCh <- err
+		}()
+	}
+
+	for i := 0; i < 6; i++ {
+		if err := <-errCh; err != nil {
+			log.Fatalf("Execute failed: %v", err)
+		}
+	}
+
+	st := bat.Stats()
+	fmt.Printf("    Batcher Telemetry: Batches=%d | Items=%d | SizeFlushes=%d | TimerFlushes=%d\n",
+		st.BatchesFlushed, st.ItemsProcessed, st.SizeFlushes, st.TimerFlushes)
 }
