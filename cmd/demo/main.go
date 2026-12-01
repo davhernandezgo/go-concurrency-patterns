@@ -15,6 +15,7 @@ import (
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/bulkhead"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/circuitbreaker"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/disruptor"
+	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/fairscheduler"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/fanout"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/future"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/hedged"
@@ -60,6 +61,7 @@ func main() {
 	runDisruptorDemo()
 	runActorDemo()
 	runBatcherDemo()
+	runFairSchedulerDemo()
 
 	fmt.Println("\n✨ All pattern demonstrations finished successfully!")
 }
@@ -1007,4 +1009,54 @@ func runBatcherDemo() {
 	st := bat.Stats()
 	fmt.Printf("    Batcher Telemetry: Batches=%d | Items=%d | SizeFlushes=%d | TimerFlushes=%d\n",
 		st.BatchesFlushed, st.ItemsProcessed, st.SizeFlushes, st.TimerFlushes)
+}
+
+func runFairSchedulerDemo() {
+	fmt.Println("\n--- [23] Concurrency: Multi-Tenant DRR Fair Scheduler (Noisy-Neighbor Isolation) ---")
+
+	sched, err := fairscheduler.New(func(ctx context.Context, tenant string, jobID int) (string, error) {
+		if tenant == "noisy-batch" {
+			time.Sleep(8 * time.Millisecond)
+		} else {
+			time.Sleep(2 * time.Millisecond)
+		}
+		return fmt.Sprintf("%s:job-%d", tenant, jobID), nil
+	},
+		fairscheduler.WithWorkers[string, int, string](4),
+		fairscheduler.WithMaxQueuePerTenant[string, int, string](32),
+		fairscheduler.WithMaxTenantInFlight[string, int, string](2),
+		fairscheduler.WithBaseQuantum[string, int, string](1),
+		fairscheduler.WithTenantWeight[string, int, string]("enterprise-api", 3),
+		fairscheduler.WithTenantWeight[string, int, string]("noisy-batch", 1),
+		fairscheduler.WithOverflowStrategy[string, int, string](fairscheduler.OverflowDropOldest),
+	)
+	if err != nil {
+		log.Fatalf("fairscheduler.New failed: %v", err)
+	}
+	defer func() { _ = sched.Shutdown(context.Background()) }()
+
+	// Noisy tenant floods its isolated queue while enterprise-api submits interactive requests.
+	for i := 1; i <= 16; i++ {
+		_ = sched.TrySubmit("noisy-batch", i)
+	}
+
+	resCh := make(chan string, 4)
+	for i := 1; i <= 4; i++ {
+		i := i
+		go func() {
+			res, err := sched.Execute(context.Background(), "enterprise-api", i)
+			if err == nil {
+				resCh <- res
+			}
+		}()
+	}
+
+	for i := 0; i < 4; i++ {
+		fmt.Printf("    [Interactive Tenant] Completed %s without noisy-neighbor starvation\n", <-resCh)
+	}
+
+	_ = sched.Shutdown(context.Background())
+	st := sched.Stats()
+	fmt.Printf("    FairScheduler Telemetry: Submitted=%d | Dispatched=%d | Completed=%d | Dropped=%d\n",
+		st.Submitted, st.Dispatched, st.Completed, st.Dropped)
 }

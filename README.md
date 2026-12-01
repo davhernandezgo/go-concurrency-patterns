@@ -30,6 +30,7 @@
   - [15. LMAX Disruptor (Lock-Free Ring Buffer & Diamond DAG)](#15-lmax-disruptor-lock-free-ring-buffer--diamond-dag)
   - [16. Actor Model (Typed Mailboxes & Supervision Trees)](#16-actor-model-typed-mailboxes--supervision-trees)
   - [17. Group-Commit Micro-Batcher (Size, Weight & Linger Coalescing)](#17-group-commit-micro-batcher-size-weight--linger-coalescing)
+  - [18. Multi-Tenant DRR Fair Scheduler (Noisy-Neighbor Isolation)](#18-multi-tenant-drr-fair-scheduler-noisy-neighbor-isolation)
 - [Catalog of Patterns](#-catalog-of-patterns)
   - [Concurrency Primitives](#concurrency-primitives)
   - [Idiomatic & GoF Design Patterns](#idiomatic--gof-design-patterns)
@@ -345,6 +346,17 @@ flowchart TD
     Workers -->|"Per-Item R / error"| Producers
 ```
 
+### 18. Multi-Tenant DRR Fair Scheduler (Noisy-Neighbor Isolation)
+```mermaid
+flowchart TD
+    Producers["Multi-Tenant Callers<br/>(Execute / Submit / TrySubmit)"] -->|"Per-Tenant Overflow<br/>(Block | Reject | DropOldest)"| TQueues["Isolated Tenant Ring Queues<br/>(Tenant A Weight=3 | Tenant B Weight=1 | ...)"]
+    TQueues -->|"Active List (O(1) Doubly-Linked)"| DRR{"Deficit Round-Robin (DRR)<br/>+ MaxTenantInFlight Cap"}
+    DRR -->|"deficit >= task.cost & inFlight < Cap"| Workers["Shared Worker Pool<br/>(Work-Conserving + Panic Recovery)"]
+    DRR -->|"deficit < task.cost"| Rotate["Preserve Deficit & Rotate to Tail"]
+    Rotate --> DRR
+    Workers -->|"Per-Task Result / Error"| Producers
+```
+
 ---
 
 ## 📦 Catalog of Patterns
@@ -371,6 +383,7 @@ flowchart TD
 | **LMAX Disruptor** (`pkg/concurrency/disruptor`) | Mechanical sympathy lock-free ring buffer for ultra-high-throughput inter-thread event messaging with complex dependency graphs. | Cache-line padded atomic 64-bit sequences (false sharing prevention), power-of-two pre-allocated circular buffer with bitwise masking, single-producer & multi-producer CAS sequencers, wait strategies (`BusySpin`, `Yield`, `Sleeping`, `Blocking`), sequence barriers, Diamond DAG dependencies (e.g. parallel Journaler + Replicator -> Business Matching Engine), contiguous batch processing, zero-allocation steady state (14M+ ops/sec), and graceful drain. |
 | **Actor Model** (`pkg/concurrency/actor`) | Fault-tolerant message-driven concurrency with isolated state, bounded mailboxes, and hierarchical supervision trees. | Generic `Tell`/`TryTell` & typed `Ask` request-reply, 4 overflow strategies (`Block`, `Reject`, `DropNewest`, `DropOldest`), automatic panic recovery (`*PanicError`), `OneForOne` supervision (`Resume`, `Restart`, `Stop`, `Escalate`) with sliding-window restart limits & exponential backoff, parent-child cascade shutdown, dead-letter telemetry, and zero-allocation `Tell` fast path (~4.6M msg/sec). |
 | **Group-Commit Micro-Batcher** (`pkg/concurrency/batcher`) | High-throughput request coalescing and adaptive micro-batching for WAL group commits, bulk DB writes, and telemetry sinks. | Generic `Execute` synchronous group-commit & `Submit`/`TrySubmit` async paths (`0 allocs/op`), dual-trigger flushing (`MaxBatchSize`, `MaxBatchWeight` custom sizer, and `MaxWait` linger timer), bounded circular ring buffer with `Block`/`Reject`/`DropOldest` backpressure, concurrent flush semaphore, context cancellation skip, panic recovery, `Flush` barriers, and graceful `Shutdown` drain. |
+| **Multi-Tenant DRR Fair Scheduler** (`pkg/concurrency/fairscheduler`) | Deficit Round-Robin (DRR) task scheduler isolating noisy neighbors with weighted fairness and work conservation. | Generic `Scheduler[K, T, R]`, O(1) intrusive active-tenant list, weighted DRR quantum + custom `CostFunc` with fast-forward round advancement, optional `MaxTenantInFlight` concurrency caps, per-tenant bounded ring queues (`Block`/`Reject`/`DropOldest`), runtime `SetTenantWeight`, idle ephemeral-tenant cleanup, panic recovery, `Shutdown`/`ShutdownNow`, and zero-alloc `TrySubmit` fast path. |
 
 ### Idiomatic & GoF Design Patterns
 
@@ -438,6 +451,9 @@ BenchmarkActor_DropOldest_Overflow-10          4581324        260.4 ns/op       
 BenchmarkBatcher_Submit_Async-10              21509680         48.4 ns/op         10 B/op          0 allocs/op
 BenchmarkBatcher_Execute_GroupCommit_Parallel-10 825765      2550.0 ns/op        224 B/op          2 allocs/op
 BenchmarkBatcher_TrySubmit_DropOldest-10       8034760        131.2 ns/op         16 B/op          0 allocs/op
+BenchmarkFairScheduler_TrySubmit_MultiTenant-10 3448310        338.7 ns/op         52 B/op          0 allocs/op
+BenchmarkFairScheduler_Execute_Parallel-10       915055       1269.0 ns/op        226 B/op          2 allocs/op
+BenchmarkFairScheduler_DRR_Contention_8Tenants-10 4785285      245.4 ns/op         18 B/op          0 allocs/op
 BenchmarkWorkerPool-10                            2457     481460 ns/op       4363 B/op         16 allocs/op
 BenchmarkUnboundedGoroutines-10                   3879     294619 ns/op      40059 B/op       2001 allocs/op
 ```
