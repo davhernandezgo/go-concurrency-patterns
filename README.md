@@ -31,6 +31,7 @@
   - [16. Actor Model (Typed Mailboxes & Supervision Trees)](#16-actor-model-typed-mailboxes--supervision-trees)
   - [17. Group-Commit Micro-Batcher (Size, Weight & Linger Coalescing)](#17-group-commit-micro-batcher-size-weight--linger-coalescing)
   - [18. Multi-Tenant DRR Fair Scheduler (Noisy-Neighbor Isolation)](#18-multi-tenant-drr-fair-scheduler-noisy-neighbor-isolation)
+  - [19. Stale-While-Revalidate (SWR) Coalescing Cache](#19-stale-while-revalidate-swr-coalescing-cache)
 - [Catalog of Patterns](#-catalog-of-patterns)
   - [Concurrency Primitives](#concurrency-primitives)
   - [Idiomatic & GoF Design Patterns](#idiomatic--gof-design-patterns)
@@ -357,6 +358,19 @@ flowchart TD
     Workers -->|"Per-Task Result / Error"| Producers
 ```
 
+### 19. Stale-While-Revalidate (SWR) Coalescing Cache
+```mermaid
+flowchart TD
+    Caller["Concurrent Readers"] -->|"hash(key) & shardMask"| Shard["Sharded LRU Bucket + Singleflight"]
+    Shard -->|"t < SoftExpiry"| Fresh["Fresh Hit (0 allocs/op)"]
+    Shard -->|"SoftExpiry <= t < HardExpiry"| Stale["Return Stale Immediately"]
+    Stale -->|"1st stale caller & sem slot free"| Bg["Async Background Refresh"]
+    Shard -->|"Miss or t >= HardExpiry"| SF{"In-Flight Load Exists?"}
+    SF -->|"Yes (Coalesced)"| Wait["Await Shared Result"]
+    SF -->|"No (Leader)"| Load["Invoke Loader + Update LRU"]
+    Load --> Wait
+```
+
 ---
 
 ## 📦 Catalog of Patterns
@@ -384,6 +398,7 @@ flowchart TD
 | **Actor Model** (`pkg/concurrency/actor`) | Fault-tolerant message-driven concurrency with isolated state, bounded mailboxes, and hierarchical supervision trees. | Generic `Tell`/`TryTell` & typed `Ask` request-reply, 4 overflow strategies (`Block`, `Reject`, `DropNewest`, `DropOldest`), automatic panic recovery (`*PanicError`), `OneForOne` supervision (`Resume`, `Restart`, `Stop`, `Escalate`) with sliding-window restart limits & exponential backoff, parent-child cascade shutdown, dead-letter telemetry, and zero-allocation `Tell` fast path (~4.6M msg/sec). |
 | **Group-Commit Micro-Batcher** (`pkg/concurrency/batcher`) | High-throughput request coalescing and adaptive micro-batching for WAL group commits, bulk DB writes, and telemetry sinks. | Generic `Execute` synchronous group-commit & `Submit`/`TrySubmit` async paths (`0 allocs/op`), dual-trigger flushing (`MaxBatchSize`, `MaxBatchWeight` custom sizer, and `MaxWait` linger timer), bounded circular ring buffer with `Block`/`Reject`/`DropOldest` backpressure, concurrent flush semaphore, context cancellation skip, panic recovery, `Flush` barriers, and graceful `Shutdown` drain. |
 | **Multi-Tenant DRR Fair Scheduler** (`pkg/concurrency/fairscheduler`) | Deficit Round-Robin (DRR) task scheduler isolating noisy neighbors with weighted fairness and work conservation. | Generic `Scheduler[K, T, R]`, O(1) intrusive active-tenant list, weighted DRR quantum + custom `CostFunc` with fast-forward round advancement, optional `MaxTenantInFlight` concurrency caps, per-tenant bounded ring queues (`Block`/`Reject`/`DropOldest`), runtime `SetTenantWeight`, idle ephemeral-tenant cleanup, panic recovery, `Shutdown`/`ShutdownNow`, and zero-alloc `TrySubmit` fast path. |
+| **SWR Coalescing Cache** (`pkg/concurrency/swrcache`) | Sharded Stale-While-Revalidate (SWR) cache with per-key singleflight coalescing and bounded O(1) LRU eviction. | Generic `Cache[K, V]`, power-of-2 FNV-1a sharding, zero-alloc fresh hits (`65 ns/op`), non-blocking SWR background reloads capped by bounded semaphore, thundering-herd singleflight coalescing detached from single-waiter cancellation, negative-TTL error shielding, panic recovery, and atomic telemetry. |
 
 ### Idiomatic & GoF Design Patterns
 
@@ -454,6 +469,9 @@ BenchmarkBatcher_TrySubmit_DropOldest-10       8034760        131.2 ns/op       
 BenchmarkFairScheduler_TrySubmit_MultiTenant-10 3448310        338.7 ns/op         52 B/op          0 allocs/op
 BenchmarkFairScheduler_Execute_Parallel-10       915055       1269.0 ns/op        226 B/op          2 allocs/op
 BenchmarkFairScheduler_DRR_Contention_8Tenants-10 4785285      245.4 ns/op         18 B/op          0 allocs/op
+BenchmarkSWRCache_Get_FreshHit-10                 18401416        65.2 ns/op          0 B/op          0 allocs/op
+BenchmarkSWRCache_Get_FreshHit_Parallel-10        14173765        84.4 ns/op          0 B/op          0 allocs/op
+BenchmarkSWRCache_Get_CoalescedMiss_Parallel-10    1530444       772.4 ns/op        147 B/op          2 allocs/op
 BenchmarkWorkerPool-10                            2457     481460 ns/op       4363 B/op         16 allocs/op
 BenchmarkUnboundedGoroutines-10                   3879     294619 ns/op      40059 B/op       2001 allocs/op
 ```

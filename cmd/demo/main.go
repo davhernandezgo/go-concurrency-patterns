@@ -25,6 +25,7 @@ import (
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/retry"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/scattergather"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/singleflight"
+	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/swrcache"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/timingwheel"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/workerpool"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/workstealing"
@@ -62,6 +63,7 @@ func main() {
 	runActorDemo()
 	runBatcherDemo()
 	runFairSchedulerDemo()
+	runSWRCacheDemo()
 
 	fmt.Println("\n✨ All pattern demonstrations finished successfully!")
 }
@@ -1059,4 +1061,41 @@ func runFairSchedulerDemo() {
 	st := sched.Stats()
 	fmt.Printf("    FairScheduler Telemetry: Submitted=%d | Dispatched=%d | Completed=%d | Dropped=%d\n",
 		st.Submitted, st.Dispatched, st.Completed, st.Dropped)
+}
+
+func runSWRCacheDemo() {
+	fmt.Println("\n--- [24] Concurrency: Stale-While-Revalidate Coalescing Cache ---")
+
+	var originCalls int
+	cache, err := swrcache.New(func(ctx context.Context, key string) (string, error) {
+		originCalls++
+		time.Sleep(15 * time.Millisecond)
+		return fmt.Sprintf("profile:%s:v%d", key, originCalls), nil
+	},
+		swrcache.WithShards[string, string](8),
+		swrcache.WithMaxEntries[string, string](256),
+		swrcache.WithFreshTTL[string, string](25*time.Millisecond),
+		swrcache.WithStaleTTL[string, string](200*time.Millisecond),
+	)
+	if err != nil {
+		log.Fatalf("swrcache.New failed: %v", err)
+	}
+	defer func() { _ = cache.Close(context.Background()) }()
+
+	ctx := context.Background()
+	v1, _ := cache.Get(ctx, "acct-42")
+	fmt.Printf("    Cold Miss -> %s\n", v1)
+
+	// Wait until entry enters Stale-While-Revalidate window.
+	time.Sleep(35 * time.Millisecond)
+	v2, _ := cache.Get(ctx, "acct-42")
+	fmt.Printf("    Stale Hit (0ms block, triggers async reload) -> %s\n", v2)
+
+	time.Sleep(30 * time.Millisecond)
+	v3, _ := cache.Get(ctx, "acct-42")
+	fmt.Printf("    Fresh Hit (after async SWR refresh) -> %s\n", v3)
+
+	st := cache.Stats()
+	fmt.Printf("    SWRCache Telemetry: Hits=%d | StaleHits=%d | Misses=%d | BgRefreshes=%d\n",
+		st.Hits, st.StaleHits, st.Misses, st.BackgroundRefreshes)
 }
