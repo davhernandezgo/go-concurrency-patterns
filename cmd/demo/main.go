@@ -14,6 +14,7 @@ import (
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/batcher"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/bulkhead"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/circuitbreaker"
+	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/consistenthash"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/disruptor"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/fairscheduler"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/fanout"
@@ -64,6 +65,7 @@ func main() {
 	runBatcherDemo()
 	runFairSchedulerDemo()
 	runSWRCacheDemo()
+	runConsistentHashDemo()
 
 	fmt.Println("\n✨ All pattern demonstrations finished successfully!")
 }
@@ -1098,4 +1100,41 @@ func runSWRCacheDemo() {
 	st := cache.Stats()
 	fmt.Printf("    SWRCache Telemetry: Hits=%d | StaleHits=%d | Misses=%d | BgRefreshes=%d\n",
 		st.Hits, st.StaleHits, st.Misses, st.BackgroundRefreshes)
+}
+
+func runConsistentHashDemo() {
+	fmt.Println("\n--- [25] Concurrency: Consistent Hashing Ring with Virtual Nodes & Bounded Loads ---")
+
+	ring, err := consistenthash.New[string](
+		consistenthash.WithReplicas[string](128),
+		consistenthash.WithLoadFactor[string](1.25),
+	)
+	if err != nil {
+		log.Fatalf("consistenthash.New failed: %v", err)
+	}
+	for _, shard := range []string{"cache-us-east-1", "cache-us-west-2", "cache-eu-west-1"} {
+		_ = ring.Add(shard)
+	}
+
+	replicas, _ := ring.LocateN("tenant:acme:session", 2)
+	fmt.Printf("    Replication Placement (RF=2): %v\n", replicas)
+
+	// Simulate a hot-key burst exceeding bounded load on primary node -> automatic spillover.
+	var leases []*consistenthash.Lease[string]
+	dist := make(map[string]int)
+	for i := 0; i < 12; i++ {
+		lease, err := ring.Acquire("hot-key:flash-sale")
+		if err != nil {
+			log.Fatalf("Acquire failed: %v", err)
+		}
+		leases = append(leases, lease)
+		dist[lease.Node()]++
+	}
+	for _, l := range leases {
+		l.Release()
+	}
+
+	st := ring.Stats()
+	fmt.Printf("    Hot-Key Distribution (Bounded Load=1.25): %v | Spillovers=%d | Lookups=%d\n",
+		dist, st.BoundedSpillovers, st.Lookups)
 }
