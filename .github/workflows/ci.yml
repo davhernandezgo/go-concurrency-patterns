@@ -2,13 +2,21 @@ name: Go CI
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
   pull_request:
-    branches: [ main, master ]
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build:
-    name: Build & Test
+  lint-and-build:
+    name: Format, Vet & Build
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -18,13 +26,65 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.22'
-          check-latest: true
+          cache: true
 
       - name: Verify dependencies
         run: go mod verify
 
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Build all packages
+        run: go build ./...
+
+  test:
+    name: Race Tests & Coverage
+    needs: lint-and-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache: true
+
       - name: Run Unit Tests with Race Detector
-        run: go test -v -race ./...
+        run: go test -v -race -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: Report Total Coverage
+        run: go tool cover -func=coverage.out | tail -n 1
+
+      - name: Upload Coverage Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage-report
+          path: coverage.out
+
+  benchmarks:
+    name: Benchmark Smoke Suite
+    needs: lint-and-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache: true
 
       - name: Run Benchmarks
-        run: go test -bench=. -benchmem ./...
+        run: go test -run=^$ -bench=. -benchmem -benchtime=100ms ./...
