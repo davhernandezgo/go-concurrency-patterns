@@ -25,6 +25,7 @@ import (
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/ratelimiter"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/retry"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/scattergather"
+	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/semaphore"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/singleflight"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/swrcache"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/timingwheel"
@@ -66,6 +67,7 @@ func main() {
 	runFairSchedulerDemo()
 	runSWRCacheDemo()
 	runConsistentHashDemo()
+	runWeightedSemaphoreDemo()
 
 	fmt.Println("\n✨ All pattern demonstrations finished successfully!")
 }
@@ -1137,4 +1139,34 @@ func runConsistentHashDemo() {
 	st := ring.Stats()
 	fmt.Printf("    Hot-Key Distribution (Bounded Load=1.25): %v | Spillovers=%d | Lookups=%d\n",
 		dist, st.BoundedSpillovers, st.Lookups)
+}
+
+func runWeightedSemaphoreDemo() {
+	fmt.Println("\n--- [26] Concurrency: Weighted Fair Semaphore (FIFO Anti-Starvation) ---")
+
+	sem := semaphore.MustNew(10)
+	ctx := context.Background()
+
+	_ = sem.Acquire(ctx, 6)
+	fmt.Printf("    Acquired 6/10 permits -> InUse=%d, Available=%d\n",
+		sem.Stats().InUse, sem.Stats().Available)
+
+	// Remaining 4 permits allow a medium task, while a weight-7 task waits in FIFO order.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := sem.Acquire(ctx, 7); err == nil {
+			fmt.Printf("    Heavy task (weight=7) admitted cleanly without starvation! InUse=%d\n",
+				sem.Stats().InUse)
+			_ = sem.Release(7)
+		}
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	_ = sem.Release(6)
+	<-done
+
+	st := sem.Stats()
+	fmt.Printf("    Semaphore Telemetry: Capacity=%d | Acquired=%d | Released=%d | Rejected=%d\n",
+		st.Capacity, st.TotalAcquired, st.TotalReleased, st.TotalRejected)
 }

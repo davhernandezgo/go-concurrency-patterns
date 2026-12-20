@@ -46,6 +46,9 @@ jobs:
       - name: Build all packages
         run: go build ./...
 
+      - name: Smoke run interactive demo binary
+        run: go run ./cmd/demo/main.go > /dev/null
+
   test:
     name: Race Tests & Coverage
     needs: lint-and-build

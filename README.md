@@ -1,7 +1,7 @@
 # Go Concurrency & Design Patterns in Action
 
 [![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://golang.org)
-[![Build Status](https://img.shields.io/badge/CI-Passing-2ea44f?style=for-the-badge&logo=githubactions&logoColor=white)](https://github.com/davhernandezgo/go-concurrency-patterns/actions)
+[![CI](https://github.com/davhernandezgo/go-concurrency-patterns/actions/workflows/ci.yml/badge.svg)](https://github.com/davhernandezgo/go-concurrency-patterns/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
 [![Coverage](https://img.shields.io/badge/Coverage-100%25-brightgreen?style=for-the-badge)](https://github.com/davhernandezgo/go-concurrency-patterns)
 
@@ -33,6 +33,7 @@
   - [18. Multi-Tenant DRR Fair Scheduler (Noisy-Neighbor Isolation)](#18-multi-tenant-drr-fair-scheduler-noisy-neighbor-isolation)
   - [19. Stale-While-Revalidate (SWR) Coalescing Cache](#19-stale-while-revalidate-swr-coalescing-cache)
   - [20. Consistent Hashing Ring with Bounded Loads](#20-consistent-hashing-ring-with-bounded-loads)
+  - [21. Weighted Fair Semaphore (FIFO Anti-Starvation)](#21-weighted-fair-semaphore-fifo-anti-starvation)
 - [Catalog of Patterns](#-catalog-of-patterns)
   - [Concurrency Primitives](#concurrency-primitives)
   - [Idiomatic & GoF Design Patterns](#idiomatic--gof-design-patterns)
@@ -384,6 +385,18 @@ flowchart TD
     Lease -->|"Release()"| Dec["Atomic Load Decrement"]
 ```
 
+### 21. Weighted Fair Semaphore (FIFO Anti-Starvation)
+```mermaid
+flowchart TD
+    Req["Acquire(ctx, weight)"] -->|"weight <= available & queue empty"| Fast["Fast-Path Grant"]
+    Req -->|"insufficient capacity or waiters > 0"| Queue["Enqueue Waiter in Strict FIFO List"]
+    Queue -->|"ctx.Done()"| Cancel["Remove Waiter & Wake Eligible Next"]
+    Release["Release(weight) / SetCapacity(new)"] -->|"Check head of FIFO queue"| Wake{"available >= front.weight?"}
+    Wake -->|"Yes"| Grant["Grant & Close front.ready"]
+    Grant --> Wake
+    Wake -->|"No (Preserve Fairness)"| Stop["Stop Scan (Anti-Starvation)"]
+```
+
 ---
 
 ## 📦 Catalog of Patterns
@@ -413,6 +426,7 @@ flowchart TD
 | **Multi-Tenant DRR Fair Scheduler** (`pkg/concurrency/fairscheduler`) | Deficit Round-Robin (DRR) task scheduler isolating noisy neighbors with weighted fairness and work conservation. | Generic `Scheduler[K, T, R]`, O(1) intrusive active-tenant list, weighted DRR quantum + custom `CostFunc` with fast-forward round advancement, optional `MaxTenantInFlight` concurrency caps, per-tenant bounded ring queues (`Block`/`Reject`/`DropOldest`), runtime `SetTenantWeight`, idle ephemeral-tenant cleanup, panic recovery, `Shutdown`/`ShutdownNow`, and zero-alloc `TrySubmit` fast path. |
 | **SWR Coalescing Cache** (`pkg/concurrency/swrcache`) | Sharded Stale-While-Revalidate (SWR) cache with per-key singleflight coalescing and bounded O(1) LRU eviction. | Generic `Cache[K, V]`, power-of-2 FNV-1a sharding, zero-alloc fresh hits (`65 ns/op`), non-blocking SWR background reloads capped by bounded semaphore, thundering-herd singleflight coalescing detached from single-waiter cancellation, negative-TTL error shielding, panic recovery, and atomic telemetry. |
 | **Consistent Hash Ring (Bounded Loads)** (`pkg/concurrency/consistenthash`) | Virtual-node consistent hashing ring with weighted capacity, replication-aware `LocateN`, and Mirrokni-Thorup-Zadimoghaddam bounded-load spillover. | Generic `Ring[N comparable]`, zero-alloc FNV-1a + SplitMix64 `Locate` (`25 ns/op`, `0 B/op`), atomic CAS `Acquire`/`Release` leases preventing hot-key cascades, stack-allocated distinct-node tracking, safe dynamic `AddWeighted`/`Remove`, and telemetry counters. |
+| **Weighted Fair Semaphore** (`pkg/concurrency/semaphore`) | Bounded weighted resource admission control with strict FIFO waiter queue and dynamic capacity resizing. | Anti-starvation FIFO queueing, `TryAcquire`, `Acquire(ctx, weight)` with safe cancellation cleanup that wakes subsequent waiters, `SetCapacity`, bounds validation (`ErrExceedsCapacity`, `ErrReleaseExceedsAcquired`), and `StatsSnapshot` telemetry. |
 
 ### Idiomatic & GoF Design Patterns
 
@@ -489,6 +503,9 @@ BenchmarkSWRCache_Get_CoalescedMiss_Parallel-10    1530444       772.4 ns/op    
 BenchmarkConsistentHash_Locate-10                   47207016        25.1 ns/op          0 B/op          0 allocs/op
 BenchmarkConsistentHash_Locate_Parallel-10           7730312       163.7 ns/op          0 B/op          0 allocs/op
 BenchmarkConsistentHash_AcquireRelease_Parallel-10   3448284       323.1 ns/op         48 B/op          1 allocs/op
+BenchmarkWeightedSemaphore_Uncontended-10            4205196        28.0 ns/op          0 B/op          0 allocs/op
+BenchmarkWeightedSemaphore_Contended-10               558734       208.9 ns/op          2 B/op          0 allocs/op
+BenchmarkWeightedSemaphore_TryAcquire-10              701702       186.3 ns/op          0 B/op          0 allocs/op
 BenchmarkWorkerPool-10                            2457     481460 ns/op       4363 B/op         16 allocs/op
 BenchmarkUnboundedGoroutines-10                   3879     294619 ns/op      40059 B/op       2001 allocs/op
 ```
