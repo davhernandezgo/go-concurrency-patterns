@@ -34,6 +34,7 @@
   - [19. Stale-While-Revalidate (SWR) Coalescing Cache](#19-stale-while-revalidate-swr-coalescing-cache)
   - [20. Consistent Hashing Ring with Bounded Loads](#20-consistent-hashing-ring-with-bounded-loads)
   - [21. Weighted Fair Semaphore (FIFO Anti-Starvation)](#21-weighted-fair-semaphore-fifo-anti-starvation)
+  - [22. Sharded Reference-Counted Keyed Lock (Zero-Leak)](#22-sharded-reference-counted-keyed-lock-zero-leak)
 - [Catalog of Patterns](#-catalog-of-patterns)
   - [Concurrency Primitives](#concurrency-primitives)
   - [Idiomatic & GoF Design Patterns](#idiomatic--gof-design-patterns)
@@ -397,6 +398,18 @@ flowchart TD
     Wake -->|"No (Preserve Fairness)"| Stop["Stop Scan (Anti-Starvation)"]
 ```
 
+### 22. Sharded Reference-Counted Keyed Lock (Zero-Leak)
+```mermaid
+flowchart TD
+    Req["Lock(ctx, key) / TryLock(key)"] -->|"FNV-1a / SplitMix64 & shardMask"| Shard["Lock Stripe (64 Shards)"]
+    Shard -->|"entry == nil or unlocked"| Grant["Create/Reuse Entry (refs++) & Grant"]
+    Shard -->|"entry.locked == true"| Wait["Enqueue FIFO Waiter (refs++)"]
+    Wait -->|"ctx.Done()"| Cancel["Remove Waiter (refs--) & Evict if 0"]
+    Unlock["unlock() (sync.Once)"] -->|"refs--"| Next{"Waiters > 0?"}
+    Next -->|"Yes"| HandOff["Transfer Lock to FIFO Head"]
+    Next -->|"No & refs == 0"| Evict["Delete Key From Shard Map (Zero-Leak)"]
+```
+
 ---
 
 ## 📦 Catalog of Patterns
@@ -427,6 +440,7 @@ flowchart TD
 | **SWR Coalescing Cache** (`pkg/concurrency/swrcache`) | Sharded Stale-While-Revalidate (SWR) cache with per-key singleflight coalescing and bounded O(1) LRU eviction. | Generic `Cache[K, V]`, power-of-2 FNV-1a sharding, zero-alloc fresh hits (`65 ns/op`), non-blocking SWR background reloads capped by bounded semaphore, thundering-herd singleflight coalescing detached from single-waiter cancellation, negative-TTL error shielding, panic recovery, and atomic telemetry. |
 | **Consistent Hash Ring (Bounded Loads)** (`pkg/concurrency/consistenthash`) | Virtual-node consistent hashing ring with weighted capacity, replication-aware `LocateN`, and Mirrokni-Thorup-Zadimoghaddam bounded-load spillover. | Generic `Ring[N comparable]`, zero-alloc FNV-1a + SplitMix64 `Locate` (`25 ns/op`, `0 B/op`), atomic CAS `Acquire`/`Release` leases preventing hot-key cascades, stack-allocated distinct-node tracking, safe dynamic `AddWeighted`/`Remove`, and telemetry counters. |
 | **Weighted Fair Semaphore** (`pkg/concurrency/semaphore`) | Bounded weighted resource admission control with strict FIFO waiter queue and dynamic capacity resizing. | Anti-starvation FIFO queueing, `TryAcquire`, `Acquire(ctx, weight)` with safe cancellation cleanup that wakes subsequent waiters, `SetCapacity`, bounds validation (`ErrExceedsCapacity`, `ErrReleaseExceedsAcquired`), and `StatsSnapshot` telemetry. |
+| **Sharded Keyed Lock** (`pkg/concurrency/keyedlock`) | Generic sharded per-key mutual exclusion with automatic reference-counted eviction and context cancellation. | `KeyedLock[K comparable]` with power-of-2 FNV-1a/SplitMix64 shards, FIFO per-key wait queue, `Lock(ctx, key)`, `TryLock(key)`, panic-safe `Do()`, idempotent `sync.Once` unlock, zero-leak map eviction when `refs == 0`, and atomic telemetry. |
 
 ### Idiomatic & GoF Design Patterns
 
@@ -506,6 +520,9 @@ BenchmarkConsistentHash_AcquireRelease_Parallel-10   3448284       323.1 ns/op  
 BenchmarkWeightedSemaphore_Uncontended-10            4205196        28.0 ns/op          0 B/op          0 allocs/op
 BenchmarkWeightedSemaphore_Contended-10               558734       208.9 ns/op          2 B/op          0 allocs/op
 BenchmarkWeightedSemaphore_TryAcquire-10              701702       186.3 ns/op          0 B/op          0 allocs/op
+BenchmarkKeyedLock_Uncontended-10                     509580       250.4 ns/op        160 B/op          4 allocs/op
+BenchmarkKeyedLock_MultiKeyParallel-10                286772       439.0 ns/op        161 B/op          4 allocs/op
+BenchmarkKeyedLock_TryLockUncontended-10              484416       214.0 ns/op        128 B/op          3 allocs/op
 BenchmarkWorkerPool-10                            2457     481460 ns/op       4363 B/op         16 allocs/op
 BenchmarkUnboundedGoroutines-10                   3879     294619 ns/op      40059 B/op       2001 allocs/op
 ```
