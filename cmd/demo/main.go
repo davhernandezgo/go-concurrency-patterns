@@ -20,6 +20,7 @@ import (
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/fanout"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/future"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/hedged"
+	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/keyedlock"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/pipeline"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/pubsub"
 	"github.com/davhernandezgo/go-concurrency-patterns/pkg/concurrency/ratelimiter"
@@ -68,6 +69,7 @@ func main() {
 	runSWRCacheDemo()
 	runConsistentHashDemo()
 	runWeightedSemaphoreDemo()
+	runKeyedLockDemo()
 
 	fmt.Println("\n✨ All pattern demonstrations finished successfully!")
 }
@@ -1169,4 +1171,25 @@ func runWeightedSemaphoreDemo() {
 	st := sem.Stats()
 	fmt.Printf("    Semaphore Telemetry: Capacity=%d | Acquired=%d | Released=%d | Rejected=%d\n",
 		st.Capacity, st.TotalAcquired, st.TotalReleased, st.TotalRejected)
+}
+
+func runKeyedLockDemo() {
+	fmt.Println("\n--- [27] Concurrency: Sharded Reference-Counted Keyed Lock ---")
+
+	kl := keyedlock.MustNew[string](keyedlock.WithShardCount[string](32))
+	ctx := context.Background()
+
+	_ = kl.Do(ctx, "wallet:user-1", func(context.Context) error {
+		fmt.Println("    Acquired exclusive per-key lock for wallet:user-1")
+		return nil
+	})
+
+	if unlock, ok := kl.TryLock("wallet:user-2"); ok {
+		fmt.Println("    TryLock succeeded on independent key wallet:user-2")
+		unlock()
+	}
+
+	st := kl.Stats()
+	fmt.Printf("    KeyedLock Telemetry: Shards=%d | ActiveKeys=%d | Acquired=%d | Released=%d (Zero-Leak)\n",
+		st.ShardCount, st.ActiveKeys, st.TotalAcquired, st.TotalReleased)
 }
